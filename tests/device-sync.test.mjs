@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createStorageService, STORAGE_KEYS, onCollectionChanged } from "../storage-service.mjs";
 import { SYNC_RECORDS } from "../sync-records.mjs";
+import { estimateSyncUsage } from "../feature-generation.mjs";
 import { createStorageService as oldWriter } from "./fixtures/published-v1.6/storage-service.mjs";
 import { makeArea, makeState } from "./helpers/feature-storage-fixtures.mjs";
 
@@ -182,4 +183,48 @@ test("storage notifications ignore local writes and equivalent browser-reordered
   listener({ [key]: { newValue: "X" } }, "sync");
   listener({ [key]: { oldValue: "X" } }, "sync");
   assert.equal(called, 2);
+});
+
+for (const model of ["last-delivered", "server-first"]) {
+  test("25 offline pairs across restarts do not leak losing snapshots: " + model, async () => {
+    const locals = [makeArea(), makeArea()], foreign = STORAGE_KEYS.chunkPrefix + "foreign-staging:0";
+    let shared = { ...await seed(), [foreign]: "unconfirmed data from another device" };
+    const expected = base().links.map(x => x.id);
+    for (let round = 0; round < 25; round++) {
+      const initial = shared, replicas = [];
+      for (const [device, local] of locals.entries()) {
+        const area = makeArea(initial, { beforeSet: items => {
+          const u = estimateSyncUsage(area.data, items);
+          assert.ok(u.totalBytes <= 102400 && u.itemCount <= 512 && u.maxItemBytes <= 8192);
+        } });
+        const id = "round-" + round + "-" + device;
+        // New tab/service each time, same installation's local storage.
+        const result = await createStorageService({ syncArea: area, localArea: local, logger: null }).update(base(), add(id));
+        assert.equal(result.ok, true, "round " + round + ": " + result.error);
+        expected.push(id); replicas.push(area.data);
+      }
+      shared = structuredClone(initial);
+      for (const replica of round % 2 ? replicas.reverse() : replicas) deliver(shared, initial, replica, model);
+      assert.ok(estimateSyncUsage(shared, {}).totalBytes <= 102400, "merged data exceeds quota at round " + round);
+      assert.deepEqual((await confirmed(makeArea(shared))).links.map(x => x.id).sort(), [...expected].sort());
+      assert.equal(shared[foreign], "unconfirmed data from another device");
+    }
+  });
+}
+
+test("unavailable or future cleanup receipts cannot remove foreign chunks or reject a verified site", async () => {
+  const key = STORAGE_KEYS.publishedSyncChunks, foreign = STORAGE_KEYS.chunkPrefix + "foreign-staging:0";
+  for (const mode of ["future", "failed-write"]) {
+    const sync = makeArea({ ...await seed(), [foreign]: "leave intact" });
+    const future = { version: 2, chunkKeys: [foreign] };
+    const local = makeArea(mode === "future" ? { [key]: future } : {}, {
+      beforeSet: items => { if (mode === "failed-write" && Object.hasOwn(items, key)) throw Error("receipt unavailable"); }
+    });
+    const result = await createStorageService({ syncArea: sync, localArea: local, logger: null }).update(base(), add("on-a"));
+    assert.equal(result.ok, true);
+    assert.equal((await confirmed(sync)).links.length, 43);
+    assert.equal(sync.data[foreign], "leave intact");
+    assert.deepEqual(local.data[key], mode === "future" ? future : undefined);
+    assert.ok(!Object.hasOwn(sync.data, key));
+  }
 });

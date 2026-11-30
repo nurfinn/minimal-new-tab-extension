@@ -25,6 +25,7 @@ export const STORAGE_KEYS = Object.freeze({
   localBackground: "minimalNewTabLocalBackground",
   pendingBackground: "minimalNewTabLocalBackgroundPending",
   pendingSyncWrites: "minimalNewTabPendingSyncWrites",
+  publishedSyncChunks: "minimalNewTabPublishedSyncChunks",
   legacyState: "minimalNewTabState"
 });
 
@@ -405,6 +406,7 @@ export function createStorageService({
         await finalizeBackground(preparedBackground);
         return { ok: true, changed: false };
       }
+      const publishedHere = await readPublishedChunks();
       const featurePayload = await buildFeaturePayload({
         sites: payload.sites, showAllFolder: state.showAllFolder !== false
       }, lastFeaturePayload);
@@ -473,6 +475,7 @@ export function createStorageService({
         throw new Error("Protected settings readback failed");
       }
       lastStored = verified;
+      await rememberPublishedChunks(publishedHere, [...chunkKeys, ...(feature?.descriptor.chunkKeys ?? [])]);
       lastEffectiveJson = effectiveJson;
       lastValidManifest = structuredClone(manifest);
       lastFeaturePayload = featurePayload;
@@ -537,6 +540,36 @@ export function createStorageService({
         (key.startsWith(STORAGE_KEYS.chunkPrefix) ? ownedCoreChunks : ownedFeatureChunks).add(key);
       }
     } catch (error) { warn(logger, "Не удалось прочитать журнал незавершённой записи.", error); }
+  }
+
+  // A concurrent head on another device can displace our successfully
+  // published generation *after this tab closes*. Remember which chunks this
+  // installation actually verified so the next edit can reclaim those orphans
+  // through the normal fresh head/reference checks. Never guess by age/prefix.
+  async function readPublishedChunks() {
+    if (!localArea) return null;
+    try {
+      const receipt = (await localArea.get(STORAGE_KEYS.publishedSyncChunks))[STORAGE_KEYS.publishedSyncChunks];
+      if (receipt !== undefined && !validPendingJournal(receipt)) return null;
+      const keys = (receipt?.chunkKeys ?? []).filter(key => Object.hasOwn(lastStored, key));
+      for (const key of keys) (key.startsWith(STORAGE_KEYS.chunkPrefix) ? ownedCoreChunks : ownedFeatureChunks).add(key);
+      return keys;
+    } catch (error) { warn(logger, "Не удалось прочитать список опубликованных частей.", error); return null; }
+  }
+
+  async function rememberPublishedChunks(previous, published) {
+    if (!previous) return;
+    const key = STORAGE_KEYS.publishedSyncChunks;
+    try {
+      const existing = (await localArea.get(key))[key];
+      if (existing !== undefined && !validPendingJournal(existing)) return;
+      const chunkKeys = [...new Set([...previous, ...(existing?.chunkKeys ?? []), ...published])]
+        .filter(k => Object.hasOwn(lastStored, k));
+      await localArea.set({ [key]: { version: 1, chunkKeys } });
+    } catch (error) {
+      // Missing cleanup proof must never turn a verified save into a failure.
+      warn(logger, "Не удалось запомнить опубликованные части.", error);
+    }
   }
 
   async function rememberPendingChunks(keys) {

@@ -92,12 +92,12 @@ The package checks use isolated profiles and storage fixtures, not live cross-de
 
 | Package | SHA-256 |
 | --- | --- |
-| Chrome 1.7.1 | `bb69925a1c4dddeb7339d8685df846e889bd1b659e4f2e5f12dfc6b570a4adc0` |
-| Firefox 1.7.1 | `6d17c80a17bd71a6702be1e88cef64a771a21dd643d81b57bafb148bd9e6e25c` |
+| Chrome 1.7.1 | `ef37910e0577969bb807298b73e7fd9cb0af22e3af31e45174dbae2d258794ce` |
+| Firefox 1.7.1 | `d6a11fe1e7a2c0617b2e71f754ce16cd69f33ff7911891d1eda9d63658a8d2fd` |
 
 Two initially identical 42-site profiles made changes before seeing each other's writes. In Chrome and Firefox, in both delivery orders, adding a site on A and selecting another folder on B produced **43** sites on both profiles; adding a site on each produced **44**. Checked the open tab, reloaded tab and exported JSON. Browser storage and UI were real; the transport replay was local. No Google or Mozilla account or store rollout was involved.
 
-456 unit and contract tests passed. Data from the published 1.7 ZIPs loaded without a sync rewrite. The 46 Chrome and 115 Firefox files match their ZIP entries byte-for-byte; manifests differ from 1.7 only by version. See [sync behavior and mixed-version limits](storage-recovery-capacity.md#independent-devices-171).
+459 unit and contract tests passed. A quota-constrained stress test ran 25 pairs of disconnected additions with a restarted service for each edit, under both conflict policies: all 92 sites survived, storage stayed within budget, and an unrelated staged chunk was left alone. Data from the published 1.7 ZIPs loaded without a sync rewrite. The 46 Chrome and 115 Firefox files match their ZIP entries byte-for-byte; manifests differ from 1.7 only by version. See [sync behavior and mixed-version limits](storage-recovery-capacity.md#independent-devices-171).
 
 ## What's new — English
 
