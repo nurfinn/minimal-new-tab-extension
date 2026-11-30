@@ -33,8 +33,18 @@ export async function firefoxReplica(extension, profileRoot) {
   const testDir = join(profileRoot, "instrumented-addon");
   let driver, session, origin, log = "", startupError;
   async function request(path, method = "GET", body) {
-    const res = await fetch(origin + path, { method, headers: { "content-type": "application/json" },
-      body: JSON.stringify(body), signal: AbortSignal.timeout(30000) });
+    // A cold native Firefox profile on a hosted runner can take more than 30s
+    // before the add-on is even installed. Do not extend the actual QA actions.
+    const starting = method === "POST" && path === "/session";
+    const deadline = AbortSignal.timeout(starting ? 90_000 : 30_000);
+    let res;
+    try {
+      res = await fetch(origin + path, { method, headers: { "content-type": "application/json" },
+        body: JSON.stringify(body), signal: deadline });
+    } catch (error) {
+      if (starting && deadline.aborted) throw new Error("Firefox did not start a WebDriver session within 90s: " + log, { cause: error });
+      throw error;
+    }
     const { value } = await res.json();
     if (!res.ok) throw Error(value.message || res.statusText);
     return value;
