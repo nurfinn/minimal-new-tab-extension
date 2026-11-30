@@ -1641,11 +1641,6 @@ body.has-color .signature {
   line-height: 1.45;
 }
 
-.backup-file-field {
-  grid-column: 1 / -1;
-  margin-top: 0;
-}
-
 .backup-selected-file {
   grid-column: 1 / -1;
   max-width: none;

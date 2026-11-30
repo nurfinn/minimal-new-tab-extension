@@ -34,15 +34,17 @@ export const FIREFOX_RELEASE_FILES = Object.freeze([
   'feature-generation.mjs',
   'feature-state.mjs',
   'folder-gestures.mjs',
+  'folder-selection.mjs',
   'i18n-service.mjs',
   'icons',
-  'images',
+  'images/default-background.webp',
   'newtab-core.mjs',
   'newtab.html',
   'newtab.js',
   'settings-draft.mjs',
   'site-icon.mjs',
   'storage-service.mjs',
+  'sync-records.mjs',
   'styles.css',
 ]);
 

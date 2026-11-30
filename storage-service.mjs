@@ -1,4 +1,5 @@
 import { getExtensionApi } from "./extension-api.mjs";
+import { SYNC_RECORDS, readSiteRecords, applySiteRecords, applyFolderChoice, planSiteRecords } from "./sync-records.mjs";
 import { normalizeSiteEmoji } from "./site-icon.mjs";
 import { buildFeaturePayload, canonicalFeatureJson } from "./feature-state.mjs";
 import {
@@ -14,6 +15,8 @@ const ID_PATTERN = /^[a-z\d][a-z\d._:-]{0,127}$/i;
 const COLOR_PATTERN = /^#[0-9a-f]{6}$/i;
 const IMAGE_DATA_URL_PATTERN = /^data:image\/[a-z\d.+-]+;base64,[a-z\d+/=\s]+$/i;
 const encoder = new TextEncoder();
+const EDIT_RESERVE_BYTES = 2048;
+class StorageCapacityError extends Error {}
 
 export const STORAGE_KEYS = Object.freeze({
   manifest: "minimalNewTabSyncManifest",
@@ -21,8 +24,28 @@ export const STORAGE_KEYS = Object.freeze({
   chunkPrefix: "minimalNewTabSyncChunk:",
   localBackground: "minimalNewTabLocalBackground",
   pendingBackground: "minimalNewTabLocalBackgroundPending",
+  pendingSyncWrites: "minimalNewTabPendingSyncWrites",
+  publishedSyncChunks: "minimalNewTabPublishedSyncChunks",
   legacyState: "minimalNewTabState"
 });
+
+// Chrome may reorder object properties when persisting storage values. Key
+// order is neither a change notification nor evidence that a write failed.
+export function sameStorageValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  return Object.keys(a).length === Object.keys(b).length &&
+    Object.keys(a).every(key => Object.hasOwn(b, key) && sameStorageValue(a[key], b[key]));
+}
+
+export function onCollectionChanged(listener, api = getExtensionApi()) {
+  api?.storage?.onChanged?.addListener((changes, area) => {
+    if (area === "sync" && Object.entries(changes).some(([key, change]) =>
+      (key === SYNC_RECORDS.selection || key.startsWith(SYNC_RECORDS.site) || key.startsWith(SYNC_RECORDS.removed) ||
+        SYNC_HEAD_KEYS.includes(key) || key.startsWith(STORAGE_KEYS.chunkPrefix) || key.startsWith(FEATURE_KEYS.chunkPrefix)) &&
+      !sameStorageValue(change.oldValue, change.newValue))) listener();
+  });
+}
 
 export function normalizeWebUrl(value) {
   const trimmed = typeof value === "string" ? value.trim() : "";
@@ -105,9 +128,13 @@ export function createStorageService({
   let lastFeatureDescriptor = null;
   let needsFeatureRepair = false;
   let lastStored = {};
+  let siteRecords = new Map(), legacyDeletes = new Set(), legacyInline = null;
   let pendingBootstrap = false;
   let retryInitialFeatures = false;
   const ownedFeatureChunks = new Set();
+  const ownedCoreChunks = new Set();
+  const pendingSyncChunks = new Set();
+  let pendingJournalReadable = !localArea;
   let localBackground = null;
   let saveQueue = Promise.resolve();
 
@@ -117,25 +144,38 @@ export function createStorageService({
         const loaded = await withMutationLock(() => loadSnapshot(defaultState));
         if (loaded.error !== "lock-failed") return loaded;
         // Reading is safe without the lock; bootstrap and migration writes are not.
-        const readOnly = await loadSnapshot(defaultState, false);
+        const readOnly = await loadSnapshot(defaultState, { allowWrites: false });
         writable = false;
         return { ...readOnly, ok: false, writable: false, error: "lock-failed" };
       });
     },
 
-    save(state) {
-      const snapshot = structuredClone(state);
+    readForExport(defaultState) {
       return enqueueSave(() => withMutationLock(async () => {
-        const loaded = await loadSnapshot(snapshot);
-        if (!loaded.ok || !loaded.writable) return { ok: false, changed: false, error: "storage-unavailable" };
-        return saveSnapshot(snapshot);
+        const snapshot = await loadSnapshot(defaultState, { allowWrites: false });
+        if (!snapshot.ok) return { ok: false, error: snapshot.error ?? "read-failed" };
+        // With no readable head, in-flight chunks are not proof of an empty installation.
+        if (snapshot.source === "defaults" && (!snapshot.writable || Object.keys(lastStored).some(key =>
+          key.startsWith(STORAGE_KEYS.chunkPrefix) || key.startsWith(FEATURE_KEYS.chunkPrefix)))) {
+          return { ok: false, error: "invalid-data" };
+        }
+        return { ok: true, state: snapshot.state };
       }));
     },
 
-    update(defaultState, transform) {
+    save(state) {
+      const snapshot = structuredClone(state);
+      return enqueueSave(() => withMutationLock(async () => {
+        const loaded = await loadSnapshot(snapshot, { migrateLegacy: false });
+        if (!loaded.ok || !loaded.writable) return { ok: false, changed: false, error: "storage-unavailable" };
+        return saveLoadedSnapshot(snapshot, loaded);
+      }));
+    },
+
+    update(defaultState, transform, options = {}) {
       return enqueueSave(() =>
         withMutationLock(async () => {
-          const loaded = await loadSnapshot(defaultState);
+          const loaded = await loadSnapshot(defaultState, { migrateLegacy: false, allowWrites: false });
           if (!loaded.ok || !loaded.writable) {
             return {
               ok: false,
@@ -159,7 +199,10 @@ export function createStorageService({
             };
           }
 
-          const result = await saveSnapshot(candidate);
+          const selectionChanged = candidate?.selectedFolderId !== loaded.state.selectedFolderId;
+          const selectionOnly = (options.navigationOnly || selectionChanged) && sameExceptSelection(candidate, loaded.state);
+          const result = selectionOnly ? await saveSelection(candidate, loaded.state) :
+            await saveLoadedSnapshot(candidate, loaded, options);
           return {
             ...result,
             state: structuredClone(result.ok ? candidate : loaded.state)
@@ -169,7 +212,7 @@ export function createStorageService({
     }
   };
 
-  async function loadSnapshot(defaultState, allowWrites = true) {
+  async function loadSnapshot(defaultState, { allowWrites = true, migrateLegacy = allowWrites } = {}) {
       const safeDefaults = structuredClone(defaultState);
       if (!syncArea) {
         writable = false;
@@ -186,13 +229,18 @@ export function createStorageService({
       }
 
       lastStored = stored;
+      const records = readSiteRecords(stored, isValidId, isValidSiteRecord);
+      siteRecords = records ?? new Map();
+      legacyDeletes = new Set();
+      legacyInline = null;
+      await restorePendingChunks();
       writable = true;
       pendingBootstrap = false;
       let layer = readFeatureLayer(stored);
       const featureKeys = Object.keys(stored).filter(key => key.startsWith("minimalNewTabFeature"));
-      // Only an operation this service actually attempted can retry orphan staging.
-      // Unknown chunks in a fresh service remain read-only rather than being guessed away.
-      if (retryInitialFeatures && layer.status === "invalid" &&
+      // Only staging proved to belong to this installation can be retried.
+      // The local journal carries that proof across restarts; foreign chunks do not.
+      if ((retryInitialFeatures || pendingSyncChunks.size) && layer.status === "invalid" &&
         !Object.hasOwn(stored, FEATURE_KEYS.manifest) && !Object.hasOwn(stored, FEATURE_KEYS.backupManifest) &&
         featureKeys.every(key => ownedFeatureChunks.has(key))) {
         layer = { status: "absent", payload: null, descriptor: null };
@@ -205,6 +253,11 @@ export function createStorageService({
       }
       const primaryManifest = normalizeManifest(stored[STORAGE_KEYS.manifest]);
       const backupManifest = normalizeManifest(stored[STORAGE_KEYS.backupManifest]);
+      for (const manifest of [primaryManifest, backupManifest]) {
+        for (const descriptor of [manifest?.active, manifest?.previous]) {
+          if (readGeneration(stored, descriptor)) descriptor.chunkKeys.forEach(key => ownedCoreChunks.add(key));
+        }
+      }
       const candidates = [
         { descriptor: primaryManifest?.active, source: "sync" },
         { descriptor: primaryManifest?.previous, source: "recovered" },
@@ -228,6 +281,21 @@ export function createStorageService({
           logger
         );
         localBackground = materialized.localBackground;
+        const version = candidate.descriptor.siteRecordsVersion;
+        if (!records || (version !== undefined && version !== 1)) {
+          writable = false;
+          return { ok: false, writable: false, source: "record-error", error: "invalid-data", state: materialized.state };
+        }
+        if (version === undefined && siteRecords.size) {
+          legacyInline = resolved.payload.sites;
+          const previous = candidate.source === "sync" ? readGeneration(stored, primaryManifest?.previous) : null;
+          for (const id of Object.keys(previous?.payload.sites ?? {})) {
+            if (siteRecords.has(id) && !Object.hasOwn(legacyInline, id)) legacyDeletes.add(id);
+          }
+        }
+        materialized.state = applyFolderChoice(
+          applySiteRecords(materialized.state, loaded.payload.sites, siteRecords, version === 1, legacyDeletes, candidate.source === "recovered"),
+          stored[SYNC_RECORDS.selection]);
         writable = resolved.writable;
         lastFeaturePayload = resolved.featurePayload;
         lastFeatureDescriptor = resolved.featureDescriptor;
@@ -241,12 +309,12 @@ export function createStorageService({
         };
         if (allowWrites && pendingBootstrap && writable) {
           // The mutation lock is already held. Reread rather than publishing a stale first observation.
-          const fresh = await loadSnapshot(safeDefaults, false);
+          const fresh = await loadSnapshot(safeDefaults, { allowWrites: false });
           if (!fresh.ok || !fresh.writable || !pendingBootstrap) return fresh;
           try {
             await bootstrapFeatures();
             retryInitialFeatures = false;
-            return await loadSnapshot(safeDefaults, false);
+            return await loadSnapshot(safeDefaults, { allowWrites: false });
           } catch (error) {
             retryInitialFeatures = true;
             writable = false;
@@ -267,13 +335,23 @@ export function createStorageService({
       lastFeaturePayload = null;
       lastFeatureDescriptor = null;
       needsFeatureRepair = false;
-      if (layer.status !== "absent") {
+      if (!records) {
+        writable = false;
+        return { ok: false, writable: false, source: "record-error", error: "invalid-data", state: safeDefaults };
+      }
+      if (layer.status !== "absent" || siteRecords.size) {
         writable = false;
         return { ok: true, writable: false, source: "defaults", state: safeDefaults };
       }
-      const migration = await migrateLegacyState(safeDefaults, allowWrites);
+      if (Object.hasOwn(stored, STORAGE_KEYS.manifest) || Object.hasOwn(stored, STORAGE_KEYS.backupManifest)) {
+        // Existing metadata without any readable generation is not a fresh
+        // installation. Keep it intact and never present defaults as a backup.
+        writable = false;
+        return { ok: false, writable: false, source: "defaults", error: "invalid-data", state: safeDefaults };
+      }
+      const migration = await migrateLegacyState(safeDefaults, migrateLegacy);
       if (migration) return migration;
-      return { ok: true, writable: true, source: "defaults", state: safeDefaults };
+      return { ok: true, writable: true, source: "defaults", state: applyFolderChoice(safeDefaults, stored[SYNC_RECORDS.selection]) };
   }
 
   function enqueueSave(callback) {
@@ -296,7 +374,24 @@ export function createStorageService({
     }
   }
 
-  async function saveSnapshot(state) {
+  async function saveSelection(state, previous) {
+    const id = state.selectedFolderId;
+    if (id === previous.selectedFolderId) return { ok: true, changed: false };
+    if (!isValidId(id) || applyFolderChoice(previous, id).selectedFolderId !== id) {
+      return { ok: false, changed: false, error: "mutation-failed" };
+    }
+    try {
+      const write = { [SYNC_RECORDS.selection]: id };
+      checkWriteBudget([write]);
+      await syncArea.set(write);
+      return { ok: true, changed: true };
+    } catch (error) {
+      warn(logger, "Не удалось сохранить выбранную папку.", error);
+      return { ok: false, changed: false, error: error instanceof StorageCapacityError ? "capacity-exceeded" : "write-failed" };
+    }
+  }
+
+  async function saveSnapshot(state, loaded, options) {
     if (!writable || !syncArea) {
       return { ok: false, changed: false, error: "storage-unavailable" };
     }
@@ -311,6 +406,7 @@ export function createStorageService({
         await finalizeBackground(preparedBackground);
         return { ok: true, changed: false };
       }
+      const publishedHere = await readPublishedChunks();
       const featurePayload = await buildFeaturePayload({
         sites: payload.sites, showAllFolder: state.showAllFolder !== false
       }, lastFeaturePayload);
@@ -321,10 +417,14 @@ export function createStorageService({
         generationId: createGenerationId(), createdAt: Date.now(), previousDescriptor: lastFeatureDescriptor
       }) : null;
       const featureDescriptor = feature?.descriptor ?? lastFeatureDescriptor;
+      const generationId = createGenerationId();
+      const { writes, retire } = planSiteRecords(payload, loaded.state, siteRecords, {
+        replace: options.replaceCollection === true, persisted: Boolean(lastValidManifest), legacyDeletes, legacyInline, generationId
+      });
+      if (state.selectedFolderId !== loaded.state.selectedFolderId) writes[SYNC_RECORDS.selection] = payload.layout.selectedFolderId;
       payload.featureState = { version: 1, generationId: featureDescriptor.generationId };
       const json = JSON.stringify(payload);
 
-      const generationId = createGenerationId();
       const chunks = splitUtf8(json, CHUNK_MAX_BYTES);
       const chunkKeys = chunks.map(
         (_, index) => `${STORAGE_KEYS.chunkPrefix}${generationId}:${index}`
@@ -332,6 +432,7 @@ export function createStorageService({
 
       const descriptor = {
         storageVersion: STORAGE_VERSION,
+        siteRecordsVersion: 1,
         generationId,
         chunkKeys,
         chunkCount: chunkKeys.length,
@@ -351,9 +452,17 @@ export function createStorageService({
         ...(feature?.backupManifest ? { [FEATURE_KEYS.backupManifest]: feature.backupManifest } : {})
       };
       if (Object.keys(backups).length) stages.push(backups);
-      const heads = { [STORAGE_KEYS.manifest]: manifest, ...(feature ? { [FEATURE_KEYS.manifest]: feature.manifest } : {}) };
+      const heads = { ...writes, [STORAGE_KEYS.manifest]: manifest, ...(feature ? { [FEATURE_KEYS.manifest]: feature.manifest } : {}) };
       stages.push(heads);
+      checkEditCapacity(descriptor, Object.assign({}, ...stages.slice(0, chunks.length)), featurePayload, featureDescriptor, feature, writes);
+      await cleanupOwnedChunks();
+      try { checkWriteBudget(stages); }
+      catch (error) {
+        if (!(error instanceof StorageCapacityError)) throw error;
+        await compactRecoveryHeads();
+      }
       checkWriteBudget(stages);
+      await journalPublication([...chunkKeys, ...(feature?.descriptor.chunkKeys ?? [])]);
       await stageBackground(preparedBackground);
       if (feature) feature.descriptor.chunkKeys.forEach(key => ownedFeatureChunks.add(key));
       for (const items of stages) await syncArea.set(items);
@@ -361,10 +470,12 @@ export function createStorageService({
       const readCore = readGeneration(verified, verified[STORAGE_KEYS.manifest]?.active);
       const readFeatures = readFeatureLayer(verified, { generationId: featureDescriptor.generationId });
       if (verified[STORAGE_KEYS.manifest]?.active?.generationId !== generationId ||
+        Object.keys(writes).some(key => !sameStorageValue(verified[key], writes[key])) ||
         readCore?.json !== json || !readFeatures.payload || canonicalFeatureJson(readFeatures.payload) !== featureJson) {
         throw new Error("Protected settings readback failed");
       }
       lastStored = verified;
+      await rememberPublishedChunks(publishedHere, [...chunkKeys, ...(feature?.descriptor.chunkKeys ?? [])]);
       lastEffectiveJson = effectiveJson;
       lastValidManifest = structuredClone(manifest);
       lastFeaturePayload = featurePayload;
@@ -373,15 +484,22 @@ export function createStorageService({
       retryInitialFeatures = false;
       localBackground = preparedBackground.localBackground;
       await finalizeBackground(preparedBackground);
-      await cleanupUnreferencedChunks(syncArea, manifest, backupManifest, logger);
-      await cleanupFeatureChunks();
+      try { await cleanupOwnedChunks(); }
+      catch (error) { warn(logger, "Не удалось очистить прежние поколения настроек.", error); }
+      if (retire.length) {
+        try {
+          const fresh = await syncArea.get(retire);
+          const removed = retire.filter(key => fresh[key] === null);
+          if (removed.length) await syncArea.remove(removed);
+        } catch (error) { warn(logger, "Не удалось очистить записи удалённых сайтов.", error); }
+      }
       return { ok: true, changed: true };
     } catch (error) {
       // Rejection can follow partial application. Do not roll back or remove prepared generations.
       if (initialFeaturePublication) retryInitialFeatures = true;
       try { lastStored = await syncArea.get(null); } catch { writable = false; }
       warn(logger, "Не удалось сохранить синхронизированные настройки.", error);
-      return { ok: false, changed: false, error: "write-failed" };
+      return { ok: false, changed: false, error: error instanceof StorageCapacityError ? "capacity-exceeded" : "write-failed" };
     }
   }
 
@@ -390,7 +508,7 @@ export function createStorageService({
     for (const items of stages) {
       const usage = estimateSyncUsage(simulated, items);
       if (usage.totalBytes > 102400 || usage.maxItemBytes > 8192 || usage.itemCount > 512) {
-        throw new RangeError("Sync storage quota exceeded");
+        throw new StorageCapacityError("Sync storage quota exceeded");
       }
       simulated = { ...simulated, ...items };
     }
@@ -400,6 +518,7 @@ export function createStorageService({
     const feature = prepareFeatureGeneration(lastFeaturePayload, { generationId: createGenerationId(), createdAt: Date.now() });
     const stages = [feature.chunks, { [FEATURE_KEYS.manifest]: feature.manifest }];
     checkWriteBudget(stages);
+    await rememberPendingChunks(feature.descriptor.chunkKeys);
     feature.descriptor.chunkKeys.forEach(key => ownedFeatureChunks.add(key));
     for (const items of stages) await syncArea.set(items);
     const stored = await syncArea.get(null);
@@ -407,6 +526,160 @@ export function createStorageService({
     if (stored[FEATURE_KEYS.manifest]?.active?.generationId !== feature.descriptor.generationId ||
       !read.payload || canonicalFeatureJson(read.payload) !== feature.json) throw new Error("Feature bootstrap readback failed");
     await cleanupFeatureChunks();
+  }
+
+  async function restorePendingChunks() {
+    if (!localArea) return;
+    pendingJournalReadable = false;
+    try {
+      const journal = (await localArea.get(STORAGE_KEYS.pendingSyncWrites))[STORAGE_KEYS.pendingSyncWrites];
+      pendingJournalReadable = journal === undefined || validPendingJournal(journal);
+      if (!validPendingJournal(journal)) return;
+      for (const key of journal.chunkKeys) {
+        pendingSyncChunks.add(key);
+        (key.startsWith(STORAGE_KEYS.chunkPrefix) ? ownedCoreChunks : ownedFeatureChunks).add(key);
+      }
+    } catch (error) { warn(logger, "Не удалось прочитать журнал незавершённой записи.", error); }
+  }
+
+  // A concurrent head on another device can displace our successfully
+  // published generation *after this tab closes*. Remember which chunks this
+  // installation actually verified so the next edit can reclaim those orphans
+  // through the normal fresh head/reference checks. Never guess by age/prefix.
+  async function readPublishedChunks() {
+    if (!localArea) return null;
+    try {
+      const receipt = (await localArea.get(STORAGE_KEYS.publishedSyncChunks))[STORAGE_KEYS.publishedSyncChunks];
+      if (receipt !== undefined && !validPendingJournal(receipt)) return null;
+      const keys = (receipt?.chunkKeys ?? []).filter(key => Object.hasOwn(lastStored, key));
+      for (const key of keys) (key.startsWith(STORAGE_KEYS.chunkPrefix) ? ownedCoreChunks : ownedFeatureChunks).add(key);
+      return keys;
+    } catch (error) { warn(logger, "Не удалось прочитать список опубликованных частей.", error); return null; }
+  }
+
+  async function rememberPublishedChunks(previous, published) {
+    if (!previous) return;
+    const key = STORAGE_KEYS.publishedSyncChunks;
+    try {
+      const existing = (await localArea.get(key))[key];
+      if (existing !== undefined && !validPendingJournal(existing)) return;
+      const chunkKeys = [...new Set([...previous, ...(existing?.chunkKeys ?? []), ...published])]
+        .filter(k => Object.hasOwn(lastStored, k));
+      await localArea.set({ [key]: { version: 1, chunkKeys } });
+    } catch (error) {
+      // Missing cleanup proof must never turn a verified save into a failure.
+      warn(logger, "Не удалось запомнить опубликованные части.", error);
+    }
+  }
+
+  async function rememberPendingChunks(keys) {
+    for (const key of keys) {
+      pendingSyncChunks.add(key);
+      (key.startsWith(STORAGE_KEYS.chunkPrefix) ? ownedCoreChunks : ownedFeatureChunks).add(key);
+    }
+    await writePendingJournal();
+  }
+
+  // A published head may be the last reference proving an old chunk's ownership.
+  // Journal it before either head moves; cleanup rechecks live references before removal.
+  function journalPublication(staging = []) {
+    const existing = [...ownedCoreChunks, ...ownedFeatureChunks].filter(key => isOwnedChunkKey(key) && Object.hasOwn(lastStored, key));
+    return rememberPendingChunks([...existing, ...staging]);
+  }
+
+  async function writePendingJournal() {
+    if (!localArea) return;
+    if (!pendingJournalReadable) throw new Error("Recovery journal could not be read safely");
+    const existing = (await localArea.get(STORAGE_KEYS.pendingSyncWrites))[STORAGE_KEYS.pendingSyncWrites];
+    if (existing !== undefined && !validPendingJournal(existing)) throw new Error("Unknown pending sync journal");
+    if (pendingSyncChunks.size) {
+      await localArea.set({ [STORAGE_KEYS.pendingSyncWrites]: { version: 1, chunkKeys: [...pendingSyncChunks] } });
+    } else {
+      await localArea.remove(STORAGE_KEYS.pendingSyncWrites);
+    }
+  }
+
+  async function cleanupOwnedChunks() {
+    const stored = await syncArea.get(null);
+    assertSameHeads(lastStored, stored);
+    lastStored = stored;
+    const references = chunkReferences(stored);
+    if (!references) return;
+    const stale = [...ownedCoreChunks, ...ownedFeatureChunks].filter(key =>
+      Object.hasOwn(stored, key) && !references.direct.has(key) &&
+      !references.featurePrefixes.some(prefix => key.startsWith(prefix)));
+    if (stale.length) await syncArea.remove(stale);
+    for (const key of stale) delete lastStored[key];
+    for (const owned of [ownedCoreChunks, ownedFeatureChunks]) {
+      for (const key of owned) if (!Object.hasOwn(lastStored, key)) owned.delete(key);
+    }
+    // Referenced chunks are discoverable on the next load. Keep journal entries
+    // only for staging that could not yet be retired (including partial heads).
+    for (const key of pendingSyncChunks) {
+      if (!Object.hasOwn(lastStored, key) || references.direct.has(key)) pendingSyncChunks.delete(key);
+    }
+    if (localArea && (await localArea.get(STORAGE_KEYS.pendingSyncWrites))[STORAGE_KEYS.pendingSyncWrites]) {
+      try { await writePendingJournal(); }
+      catch (error) { warn(logger, "Не удалось очистить журнал завершённой записи.", error); }
+    }
+  }
+
+  function checkEditCapacity(descriptor, coreChunks, featurePayload, featureDescriptor, feature, writes) {
+    // Admission reserves two complete snapshots plus small-edit headroom. A
+    // collection that merely fits once must not strand its owner afterwards.
+    const simulated = { ...lastStored, ...writes };
+    for (const key of [...ownedCoreChunks, ...ownedFeatureChunks, ...SYNC_HEAD_KEYS]) delete simulated[key];
+    const reserveId = `${descriptor.generationId}-reserve`;
+    const reserveKeys = descriptor.chunkKeys.map((_, index) => `${STORAGE_KEYS.chunkPrefix}${reserveId}:${index}`);
+    const reserveCore = { ...descriptor, generationId: reserveId, chunkKeys: reserveKeys };
+    const currentFeatures = feature?.chunks ?? Object.fromEntries(featureDescriptor.chunkKeys.map(key => [key, lastStored[key]]));
+    const reserveFeatures = prepareFeatureGeneration(featurePayload, {
+      generationId: `${featureDescriptor.generationId}-reserve`, createdAt: Date.now(), previousDescriptor: featureDescriptor
+    });
+    Object.assign(simulated, coreChunks, currentFeatures, reserveFeatures.chunks,
+      Object.fromEntries(descriptor.chunkKeys.map((key, index) => [reserveKeys[index], coreChunks[key]])), {
+        [STORAGE_KEYS.manifest]: { storageVersion: 1, active: reserveCore, previous: descriptor },
+        [STORAGE_KEYS.backupManifest]: { storageVersion: 1, active: descriptor, previous: null },
+        [FEATURE_KEYS.manifest]: reserveFeatures.manifest,
+        [FEATURE_KEYS.backupManifest]: reserveFeatures.backupManifest
+      });
+    const usage = estimateSyncUsage(simulated, {});
+    if (usage.totalBytes + EDIT_RESERVE_BYTES > 102400 || usage.maxItemBytes > 8192 || usage.itemCount > 512) {
+      throw new StorageCapacityError("Not enough sync space for subsequent edits");
+    }
+  }
+
+  async function compactRecoveryHeads() {
+    const stored = await syncArea.get(null);
+    assertSameHeads(lastStored, stored);
+    lastStored = stored;
+    const current = lastValidManifest?.active;
+    const read = readGeneration(stored, current);
+    const features = lastFeatureDescriptor ? readFeatureGeneration(stored, lastFeatureDescriptor) : null;
+    const safeFeatures = lastFeatureDescriptor ? Boolean(features) : readFeatureLayer(stored).status === "absent";
+    if (!read || !safeFeatures || !chunkReferences(stored)) throw new StorageCapacityError("Cannot safely compact recovery data");
+    const coreHead = { storageVersion: 1, active: current, previous: null };
+    const featureHead = lastFeatureDescriptor ? { featureVersion: 1, active: lastFeatureDescriptor, previous: null } : null;
+    const backups = { [STORAGE_KEYS.backupManifest]: coreHead,
+      ...(featureHead ? { [FEATURE_KEYS.backupManifest]: featureHead } : {}) };
+    const heads = { [STORAGE_KEYS.manifest]: coreHead,
+      ...(featureHead ? { [FEATURE_KEYS.manifest]: featureHead } : {}) };
+    // Both references point to already-verified data, never to staging. On any
+    // partial rejection, stop before removal; at least the current copy remains.
+    // Remember retiring generations before removing their references so a
+    // restarted service can finish cleanup after a readback/remove failure.
+    await journalPublication();
+    await syncArea.set(backups);
+    await syncArea.set(heads);
+    const verified = await syncArea.get(null);
+    for (const [key, value] of Object.entries({ ...backups, ...heads })) {
+      if (!sameStorageValue(verified[key], value)) throw new Error("Recovery compaction readback failed");
+    }
+    if (readGeneration(verified, current)?.json !== read.json ||
+      (features ? readFeatureGeneration(verified, lastFeatureDescriptor)?.json !== features.json
+        : readFeatureLayer(verified).status !== "absent")) throw new Error("Compaction changed active data");
+    lastStored = verified;
+    await cleanupOwnedChunks();
   }
 
   async function cleanupFeatureChunks() {
@@ -556,7 +829,7 @@ export function createStorageService({
     }
   }
 
-  async function migrateLegacyState(defaultState, allowWrites = true) {
+  async function migrateLegacyState(defaultState, publish) {
     if (!localArea) return null;
 
     let legacy;
@@ -565,38 +838,59 @@ export function createStorageService({
       legacy = stored[STORAGE_KEYS.legacyState];
     } catch (error) {
       warn(logger, "Не удалось прочитать данные предыдущей версии.", error);
-      return null;
+      writable = false;
+      return { ok: false, writable: false, source: "read-error", error: "read-failed", state: defaultState };
     }
     if (legacy === undefined) return null;
 
     let migratedState;
     try {
-      migratedState = normalizeLegacyState(legacy, defaultState);
+      migratedState = applyFolderChoice(normalizeLegacyState(legacy, defaultState), lastStored[SYNC_RECORDS.selection]);
     } catch (error) {
       warn(logger, "Данные предыдущей версии повреждены.", error);
-      return null;
+      writable = false;
+      return { ok: false, writable: false, source: "legacy", error: "invalid-data", state: defaultState };
     }
 
-    if (!allowWrites) return { ok: true, writable: false, source: "legacy", state: migratedState };
+    // A mutation can shrink a collection that would not fit before applying its edit.
+    if (!publish) return { ok: true, writable: true, source: "legacy", state: migratedState };
 
-    const result = await saveSnapshot(migratedState);
+    const result = await saveLoadedSnapshot(migratedState, { state: migratedState, source: "legacy" });
     if (!result.ok) {
       return {
         ok: false,
         writable: true,
         source: "migration-error",
+        error: result.error,
         state: migratedState
       };
     }
 
-    try {
-      await localArea.remove(STORAGE_KEYS.legacyState);
-    } catch (error) {
-      warn(logger, "Не удалось удалить данные предыдущей версии.", error);
-    }
-
     return { ok: true, writable: true, source: "migrated", state: migratedState };
   }
+
+  async function saveLoadedSnapshot(candidate, loaded, options = {}) {
+    const result = await saveSnapshot(candidate, loaded, options);
+    if (result.ok && loaded.source === "legacy") {
+      try { await localArea.remove(STORAGE_KEYS.legacyState); }
+      catch (error) { warn(logger, "Не удалось удалить данные предыдущей версии.", error); }
+    }
+    return result;
+  }
+}
+
+function isValidSiteRecord(site) {
+  return isRecord(site) && Object.keys(site).every(key => ["title","url","folderId","emoji"].includes(key)) &&
+    isNonEmptyString(site.title, 500) && Boolean(site.url) && normalizeWebUrl(site.url) === site.url &&
+    isValidId(site.folderId) && (site.emoji === undefined || (Boolean(site.emoji) && normalizeSiteEmoji(site.emoji) === site.emoji));
+}
+
+function sameExceptSelection(a, b) {
+  if (!a || !b || !a.background || !b.background) return false;
+  // Compare the potentially multi-megabyte local wallpaper by value without serializing it.
+  return sameStorageValue(a.background, b.background) &&
+    sameStorageValue(a.links, b.links) && sameStorageValue(a.folders, b.folders) &&
+    (a.shortcutsEnabled !== false) === (b.shortcutsEnabled !== false) && (a.showAllFolder !== false) === (b.showAllFolder !== false);
 }
 
 function effectivePayloadJson(payload) {
@@ -914,23 +1208,50 @@ function splitUtf8(value, maxBytes) {
   return chunks;
 }
 
-async function cleanupUnreferencedChunks(syncArea, primaryManifest, backupManifest, logger) {
-  const referencedKeys = new Set();
-  for (const manifest of [primaryManifest, backupManifest]) {
-    for (const descriptor of [manifest?.active, manifest?.previous]) {
-      for (const key of descriptor?.chunkKeys || []) referencedKeys.add(key);
+const SYNC_HEAD_KEYS = [STORAGE_KEYS.manifest, STORAGE_KEYS.backupManifest, FEATURE_KEYS.manifest, FEATURE_KEYS.backupManifest];
+
+function assertSameHeads(before, after) {
+  if (SYNC_HEAD_KEYS.some(key => !sameStorageValue(before[key], after[key]))) {
+    throw new Error("Stored generations changed while preparing a write");
+  }
+}
+
+function isOwnedChunkKey(key) {
+  return typeof key === "string" && /^minimalNewTab(?:Sync|Feature)Chunk:[a-z\d._:-]{1,200}:\d+$/i.test(key);
+}
+
+function validPendingJournal(value) {
+  return isRecord(value) && value.version === 1 && Array.isArray(value.chunkKeys) &&
+    value.chunkKeys.length <= 1024 && value.chunkKeys.every(isOwnedChunkKey);
+}
+
+function chunkReferences(stored) {
+  const direct = new Set(), featurePrefixes = new Set();
+  for (const key of [STORAGE_KEYS.manifest, STORAGE_KEYS.backupManifest]) {
+    if (!Object.hasOwn(stored, key)) continue;
+    const manifest = normalizeManifest(stored[key]);
+    if (!manifest) return null;
+    for (const descriptor of [manifest.active, manifest.previous]) {
+      if (!descriptor) continue;
+      const read = readGeneration(stored, descriptor);
+      if (!read) return null;
+      descriptor.chunkKeys.forEach(key => direct.add(key));
+      if (read.payload.featureState?.generationId) {
+        featurePrefixes.add(`${FEATURE_KEYS.chunkPrefix}${read.payload.featureState.generationId}:`);
+      }
     }
   }
-
-  try {
-    const stored = await syncArea.get(null);
-    const staleKeys = Object.keys(stored).filter(
-      (key) => key.startsWith(STORAGE_KEYS.chunkPrefix) && !referencedKeys.has(key)
-    );
-    if (staleKeys.length > 0) await syncArea.remove(staleKeys);
-  } catch (error) {
-    warn(logger, "Не удалось очистить старые поколения настроек.", error);
+  for (const key of [FEATURE_KEYS.manifest, FEATURE_KEYS.backupManifest]) {
+    if (!Object.hasOwn(stored, key)) continue;
+    const manifest = stored[key];
+    if (manifest?.featureVersion !== 1 || !manifest.active) return null;
+    for (const descriptor of [manifest.active, manifest.previous]) {
+      if (!descriptor) continue;
+      if (!readFeatureGeneration(stored, descriptor)) return null;
+      descriptor.chunkKeys.forEach(key => direct.add(key));
+    }
   }
+  return { direct, featurePrefixes: [...featurePrefixes] };
 }
 
 function hasExactOrder(order, ids) {
