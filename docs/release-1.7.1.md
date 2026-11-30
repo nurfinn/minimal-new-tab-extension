@@ -17,6 +17,10 @@ add new product features or change the approved design, icon, wallpaper or media
   Explain storage-capacity errors before replacing a valid collection.
 - Respect newer folder choices across tabs, including deferred swipe saves.
 - Handle core-only 1.6 collections and incomplete legacy storage safely.
+- Reclaim sync space after a normal save is interrupted just after publication.
+- Export large legacy collections without migrating them; keep the original until a reduced replacement is saved.
+- Keep the chosen folder open when sync is full, without indefinitely blocking a Chrome update.
+- Restore keyboard focus and the original text selection if renaming a folder fails.
 
 ## Compatibility
 
@@ -44,7 +48,7 @@ seven original findings, additional review fixes and the full pre-version-bump
 427-test / 332-browser-scenario run, including its stated limitations. The 1.7.1
 metadata change adds a release-notes contract test and is checked again with the
 full unit suite, both builds, package validation and the targeted browser runners.
-Its runtime delta from `65e874c` is limited to the two manifests and backup
+The October candidate's runtime delta from `65e874c` was limited to the two manifests and backup
 `appVersion`; all behavior fixes are already in that reviewed checkpoint.
 
 Fresh 1.7.1 checks on 22 October 2026:
@@ -58,12 +62,30 @@ Fresh 1.7.1 checks on 22 October 2026:
 - Published 1.7 checksums remain unchanged. Both packaged manifests differ from
   published 1.7 only in the version field.
 
-Candidate ZIP SHA-256:
+Superseded 22 October candidate ZIP SHA-256 (do not submit):
 
 | Package | SHA-256 |
 | --- | --- |
 | Chrome 1.7.1 | `8cbe4d76f418fb7b5b60d4c2bd7dab0f3cdfad4b3a3ddf2ad9474a103d60224b` |
 | Firefox 1.7.1 | `4f1a61475cf7c38678d0c6646da1432bafaca888e0fb81560f537edfffe775be` |
+
+### Current candidate — 30 November 2026
+
+This candidate supersedes the October packages. Use the ZIPs whose SHA-256 values are:
+
+| Package | SHA-256 |
+| --- | --- |
+| Chrome 1.7.1 | `fa0b47366900ed7e56b9cb4c960405720f066a700e005e78e99e13ffd5db99a5` |
+| Firefox 1.7.1 | `6bb52052d66c1c98dbcf7ca8fc5983ca6fd8796dcd12574e827d2dad01c849a9` |
+
+The four review findings were reproduced on the previous candidate. Verification on the revised code includes:
+
+- 439 passing unit/contract tests, including interrupted saves, conservative cleanup and read-only legacy backup.
+- 44 cross-browser form, export, capacity and navigation checks, plus five in an actual unpacked Chromium extension with native storage and locking.
+- A 500-site local legacy collection exported intact and a reduced backup survived reload. An unreadable collection did not produce a default backup.
+- All 45 Chrome and 114 Firefox ZIP entries match their release folders. Each packaged manifest differs from its published 1.7 counterpart only in its version. Firefox package lint: zero errors, warnings or notices.
+
+The package checks use isolated profiles and storage fixtures, not live cross-device sync or store delivery.
 
 ## What's new — English
 

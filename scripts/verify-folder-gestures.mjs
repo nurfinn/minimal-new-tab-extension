@@ -100,32 +100,36 @@ function fixture() {
   };
 }
 
-async function replayRecordedSwipes(page, lastTime = 0, trace = recontactTrace) {
-  return page.evaluate(async ({ trace, lastTime }) => {
+async function replayRecordedSwipes(page, lastTime = 0, trace = recontactTrace, { paced = true } = {}) {
+  return page.evaluate(async ({ trace, lastTime, paced }) => {
     const selection = () => document.querySelector('[data-folder][aria-pressed="true"]')?.dataset.folder;
     let previous = selection();
     const folders = [];
-    const observer = new MutationObserver(() => {
+    const recordSelection = () => {
       const current = selection();
       if (current && current !== previous) { folders.push(current); previous = current; }
-    });
+    };
+    const observer = new MutationObserver(recordSelection);
     observer.observe(document.getElementById('folderRow'), { subtree: true, childList: true, attributes: true });
     const start = performance.now();
     const base = Math.max(start, lastTime) + 500;
     try {
       for (const [time, deltaX, deltaY] of trace) {
         const delay = time - (performance.now() - start);
-        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (paced && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
         const event = new WheelEvent('wheel', { deltaX, deltaY, bubbles: true, cancelable: true });
         Object.defineProperty(event, 'timeStamp', { value: base + time });
         (document.querySelector('.link-card') || document.querySelector('.content')).dispatchEvent(event);
+        // An overdue timer can dispatch several samples in one browser task.
+        // MutationObserver alone sees only the last folder for that whole batch.
+        recordSelection();
       }
       await new Promise((resolve) => setTimeout(resolve, 200));
       return { folders, lastTime: base + trace.at(-1)[0] };
     } finally {
       observer.disconnect();
     }
-  }, { trace, lastTime });
+  }, { trace, lastTime, paced });
 }
 
 async function run(browserName, build) {
@@ -381,6 +385,17 @@ async function run(browserName, build) {
         await settleSelection();
       });
     }
+    await check('a queued wheel burst records every intermediate folder in one task', async () => {
+      await page.locator('[data-folder="all"]').click();
+      await settleSelection();
+      const burst = [[0, 100, 0], [600, 100, 0], [1200, 100, 0]];
+      const replay = await replayRecordedSwipes(page, clock, burst, { paced: false });
+      clock = replay.lastTime;
+      assert.equal(await selected(), 'empty');
+      assert.deepEqual(replay.folders, ['work', 'personal', 'empty']);
+      await page.locator('[data-folder="all"]').click();
+      await settleSelection();
+    });
     await check('consecutive gestures over cards work without a click or pointer movement', async () => {
       const card = await page.locator('.link-card').first().boundingBox();
       await page.mouse.move(card.x + card.width / 2, card.y + card.height / 2);
