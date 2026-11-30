@@ -19,7 +19,7 @@ const sourceRoot = process.env.REVIEW_SOURCE_ROOT || resolve(dirname(fileURLToPa
 const output = await mkdtemp(join(tmpdir(), "minimal-tab-review-regressions-"));
 const group = process.argv[2] || "all";
 const results = [];
-const mime = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png", ".svg": "image/svg+xml" };
+const mime = { ".html": "text/html", ".mjs": "text/javascript", ".js": "text/javascript", ".css": "text/css", ".json": "application/json", ".png": "image/png", ".webp": "image/webp", ".svg": "image/svg+xml" };
 const server = createServer(async (req, res) => {
   const path = resolve(output, "." + decodeURIComponent(new URL(req.url, "http://localhost").pathname));
   if (!path.startsWith(output + sep)) { res.writeHead(403); res.end(); return; }
@@ -105,6 +105,98 @@ try {
       if (!results.at(-1).ok) console.log(results.at(-1).error);
     }
     try {
+      await check("audit", "the lossless wallpaper retains size, alpha and colors in the browser renderer", async f => {
+        const p = await f.page(), png = await readFile(join(sourceRoot, "images/default-background.png"));
+        const result = await p.evaluate(async original => {
+          const shown = document.documentElement.style.getPropertyValue("--bg-image");
+          const source = shown.match(/^url\("([^"]+)"\)$/)?.[1];
+          if (!source) return { shown, equal: false };
+          async function decode(url) {
+            const img = new Image(); img.src = url; await img.decode();
+            const canvas = document.createElement("canvas");
+            canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+            const ctx = canvas.getContext("2d"); ctx.drawImage(img, 0, 0);
+            return { w: canvas.width, h: canvas.height, rgba: ctx.getImageData(0, 0, canvas.width, canvas.height).data };
+          }
+          const [a, b] = await Promise.all([decode(source), decode(original)]);
+          let different = 0, maxTranslucentDelta = 0, opaqueOrAlphaChanged = false;
+          for (let i = 0; i < a.rgba.length; i += 4) {
+            const delta = Math.max(...[0, 1, 2].map(k => Math.abs(a.rgba[i + k] - b.rgba[i + k])));
+            if (delta) different++;
+            if (a.rgba[i + 3] !== b.rgba[i + 3] || (b.rgba[i + 3] === 255 && delta)) opaqueOrAlphaChanged = true;
+            else maxTranslucentDelta = Math.max(maxTranslucentDelta, delta);
+          }
+          return { source, dimensions: [a.w, a.h, b.w, b.h], different, opaqueOrAlphaChanged, maxTranslucentDelta };
+        }, "data:image/png;base64," + png.toString("base64"));
+        assert.equal(result.source, "images/default-background.webp");
+        assert.deepEqual(result.dimensions, [1472, 963, 1472, 963]);
+        assert.equal(result.opaqueOrAlphaChanged, false);
+        // The assets decode to identical straight RGBA. Canvas premultiplies
+        // one translucent border column differently in Chromium's two decoders.
+        assert.ok(result.different <= (platform === "chrome" ? 963 : 0), JSON.stringify(result));
+        assert.ok(result.maxTranslucentDelta <= 1, JSON.stringify(result));
+      });
+      await check("audit", "a regular link opens natively and its folder survives an interrupted save", async f => {
+        const p = await f.page();
+        await f.context.route("https://example.com/alpha", r => r.fulfill({ contentType: "text/html", body: "Local destination" }));
+        await p.locator(".content").dispatchEvent("wheel", { deltaX: 80, deltaY: 0, bubbles: true, cancelable: true });
+        await p.locator('[data-folder="work"][aria-pressed="true"]').waitFor();
+        f.hold(); // The closing document cannot finish its storage read.
+        const prevented = await p.evaluate(() => {
+          let cancelled;
+          document.addEventListener("click", e => { cancelled = e.defaultPrevented; }, { once: true });
+          document.querySelector('[data-open-link="alpha"]').click();
+          return cancelled;
+        });
+        assert.equal(prevented, false, "a normal anchor must not wait for sync");
+        await p.waitForURL("https://example.com/alpha");
+        f.release();
+        await f.service.update(seed(), s => { s.links.push({ id: "peer", title: "Peer", url: "https://example.org/new", folderId: "work" }); });
+        await p.goto(`${origin}/${platform}/newtab.html`);
+        await p.locator('[data-folder="work"][aria-pressed="true"]').waitFor();
+        await idle(p);
+        assert.equal((await f.current()).selectedFolderId, "work");
+        assert.equal(await p.locator('[data-open-link="peer"]').count(), 1);
+        // Once acknowledged, the local choice must not override another device on each restart.
+        await f.service.update(seed(), s => { s.selectedFolderId = "personal"; });
+        await p.reload();
+        await p.locator('[data-folder="personal"][aria-pressed="true"]').waitFor();
+      });
+      await check("audit", "the folder manager is named and each card's first tab stop opens the site", async f => {
+        const p = await f.page();
+        assert.equal(await p.locator("#addFolderButton").getAttribute("aria-label"), "Manage folders");
+        await p.locator("#settingsButton").focus(); await p.keyboard.press("Tab");
+        assert.equal(await p.evaluate(() => document.activeElement.dataset.openLink), "alpha");
+        await p.keyboard.press("Tab");
+        assert.equal(await p.evaluate(() => document.activeElement.dataset.dragLink), "alpha");
+      });
+      await check("audit", "import uses one filename, compares counts, and rechecks a changed collection", async f => {
+        const p = await f.page(), input = p.locator("#importBackupInput");
+        await p.locator("#settingsButton").click(); await p.locator("#backupSettingsTab").click();
+        assert.equal(await input.isVisible(), false, "the empty native filename must not contradict the preview");
+        const choose = p.getByRole("button", { name: "Choose a JSON file" });
+        const opened = p.waitForEvent("filechooser"); await choose.focus(); await p.keyboard.press("Enter");
+        const incoming = seed(); incoming.links.pop(); incoming.folders.pop();
+        const file = { name: "chosen.json", mimeType: "application/json", buffer: Buffer.from(serializeBackup(incoming)) };
+        await (await opened).setFiles(file);
+        await p.locator("#importPreview").waitFor();
+        assert.match(await p.locator("#importPreviewSites").textContent(), /2.*1/);
+        assert.match(await p.locator("#importPreviewFolders").textContent(), /2.*1/);
+        assert.match(await p.locator("#importSelectedFile").textContent(), /chosen\.json/);
+        await f.service.update(seed(), s => { s.links.push({ id: "new", title: "New", url: "https://example.org/added", folderId: "work" }); });
+        await p.locator("#confirmImportButton").click();
+        await until(async () => /3.*1/.test(await p.locator("#importPreviewSites").textContent()));
+        assert.equal((await f.current()).links.length, 3);
+        await p.locator("#cancelImportButton").click();
+        await input.setInputFiles(file); await p.locator("#importPreview").waitFor();
+        await f.service.update(seed(), s => { s.links[0].title = "Edited, same count"; });
+        await p.locator("#confirmImportButton").click();
+        await p.locator("#importError").waitFor();
+        assert.equal((await f.current()).links[0].title, "Edited, same count");
+        await p.locator("#confirmImportButton").click();
+        await p.locator("#importPreview").waitFor({ state: "hidden" });
+        assert.equal((await f.current()).links.length, 1);
+      });
       await check("forms", "a pending site save cannot overwrite a reopened site or its draft", async f => {
         const p = await f.page();
         await p.locator('[data-edit-link="alpha"]').click();

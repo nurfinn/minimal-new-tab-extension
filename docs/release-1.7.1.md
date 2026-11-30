@@ -17,6 +17,9 @@ add new product features or change the approved design, icon, wallpaper or media
   Explain storage-capacity errors before replacing a valid collection.
 - Respect newer folder choices across tabs, including deferred swipe saves.
 - Keep a folder switch from rewriting the sites; merge independent site additions from two updated devices.
+- Navigate to a site without waiting for folder sync. Only an unconfirmed folder ID and its input token are kept in a device-local journal; the next tab retries just that choice.
+- Show the current and incoming counts before import. If the saved sites or folders change before confirmation, show the revised preview and ask again. A single file picker status replaces the contradictory native filename.
+- Make the link the first keyboard stop in a card, name the folder manager explicitly, and ship the same default artwork as lossless WebP. Favicon sources, preview requests and permissions are unchanged.
 - Handle core-only 1.6 collections and incomplete legacy storage safely.
 - Reclaim sync space after a normal save is interrupted just after publication.
 - Export large legacy collections without migrating them; keep the original until a reduced replacement is saved.
@@ -88,7 +91,7 @@ The four review findings were reproduced on the previous candidate. Verification
 
 The package checks use isolated profiles and storage fixtures, not live cross-device sync or store delivery.
 
-### Current store ZIPs — independent-device fix (30 November 2026)
+### Superseded sync-only ZIPs (30 November 2026; do not submit)
 
 | Package | SHA-256 |
 | --- | --- |
@@ -99,13 +102,26 @@ Two initially identical 42-site profiles made changes before seeing each other's
 
 459 unit and contract tests passed. A quota-constrained stress test ran 25 pairs of disconnected additions with a restarted service for each edit, under both conflict policies: all 92 sites survived, storage stayed within budget, and an unrelated staged chunk was left alone. Data from the published 1.7 ZIPs loaded without a sync rewrite. The 46 Chrome and 115 Firefox files match their ZIP entries byte-for-byte; manifests differ from 1.7 only by version. See [sync behavior and mixed-version limits](storage-recovery-capacity.md#independent-devices-171).
 
+### Current store ZIPs — navigation, import and packaging (30 November 2026)
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Chrome 1.7.1 | 621438 | `e82ba7026ba58bf11d5aae7701ac69dcbd43edfd4b0ee63740cf3075bc2956ad` |
+| Firefox 1.7.1 | 668795 | `e21f07248ad0821ca8b5c99c491313942eb4bede8c38b37e7acb3ff54335ea80` |
+
+Both archives passed integrity and unpacked-file comparison. Validation included 465 unit/contract tests, 52 Chromium/Firefox browser regressions, 95 settings checks, and the same eight two-profile sync cases described above, rerun against these ZIPs. With an artificial 800 ms storage delay in Chrome, the median time from clicking a site just after changing folders to the start of navigation fell from 502.8 ms to 0.3 ms (five runs per build; not page load time).
+
+The PNG stays as an authoring/QA reference, not a second packaged wallpaper. Both decoded assets have identical straight RGBA data; canvas compositing is identical in the Firefox test, while Chromium can round RGB by one level in one translucent edge column (alpha and all opaque pixels match). Release notes for planned features are separate: [roadmap after 1.7.1](roadmap-after-1.7.1.md).
+
 ## What's new — English
 
 This update improves saving and backup reliability. Site and folder drafts stay
 intact during background saves, exports include the latest changes from other
 tabs, and switching folders no longer overwrites sites added on another device.
 Add sites on two updated devices and both are kept when they sync. We also improved
-recovery after interrupted saves and handling of larger collections.
+recovery after interrupted saves and handling of larger collections. Sites now
+open without waiting for your folder choice to sync. Backup import shows what
+will be replaced, and the same default background takes less space.
 
 ## Что нового — Русский
 
@@ -114,4 +130,6 @@ recovery after interrupted saves and handling of larger collections.
 изменения из других вкладок, а переключение папки больше не затирает сайт,
 добавленный на другом устройстве. Если добавить по сайту на двух устройствах
 с новой версией, после синхронизации сохранятся оба. Также улучшили восстановление после прерванного сохранения
-и работу с большими коллекциями.
+и работу с большими коллекциями. Сайты теперь открываются без ожидания
+синхронизации выбранной папки. При импорте видно, что будет заменено,
+а прежний стандартный фон занимает меньше места.

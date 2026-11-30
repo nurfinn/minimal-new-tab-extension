@@ -64,7 +64,9 @@ Custom background files stay in local browser storage on the current device. The
 
 Minimal New Tab has no account system, backend, Google OAuth, analytics, advertising, or browsing-history feature. Saved sites and preferences remain in browser storage controlled by the user.
 
-Firefox’s optional remote-icon setting uses Mozilla’s data-collection consent model. Enabling it does not grant tabs or history API access: only a saved site’s hostname may be sent to retrieve its icon. Full paths, queries, document IDs, titles, and account details are not sent.
+In Chrome, cards and address previews that use a website icon first request it from Google's favicon service. The request includes the hostname and icon size, not the saved title, URL path or query. A preview can make this request while you type, even if you later cancel. Chrome's built-in favicon source is the fallback.
+
+Firefox uses bundled icons or a fallback by default. Its optional remote-icon setting uses Mozilla’s data-collection consent model and does not grant tabs or history API access. When enabled, a missing icon for an entered or saved address can be requested from that hostname and, if needed, from Google. The icon requests do not include the entered URL’s path, query, document IDs or saved title.
 
 ## Permissions
 

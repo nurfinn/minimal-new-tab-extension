@@ -26,6 +26,7 @@ import {
 import { createStorageService, normalizeWebUrl, onCollectionChanged, sameStorageValue } from "./storage-service.mjs";
 import { createTranslator, getUiLocale, localizeDocument } from "./i18n-service.mjs";
 import { createFolderGestureRecognizer, getAdjacentFolderId } from "./folder-gestures.mjs";
+import { createFolderSelectionJournal } from "./folder-selection.mjs";
 import { normalizeSiteEmoji } from "./site-icon.mjs";
 import { getRenderableSiteEmoji } from "./emoji-support.mjs";
 import { createEmojiPicker } from "./emoji-picker.mjs";
@@ -82,7 +83,7 @@ const defaultState = {
   shortcutsEnabled: true,
   background: {
     type: "image",
-    value: "images/default-background.png",
+    value: "images/default-background.webp",
     overlay: 0,
     overlayColor: "#17122b"
   }
@@ -106,6 +107,7 @@ let backgroundFileError = null;
 let pendingBackgroundSelection = null;
 let savingBackground = false;
 let pendingImport = null;
+let importFileEpoch = 0;
 let pendingDeleteConfirmation = null;
 let deleteConfirmationReturnFocus = null;
 let renderedFolderSelection = null;
@@ -121,7 +123,7 @@ let pendingFolderSelection = null;
 let folderSelectionSaveTimer = null;
 let folderSelectionSaveInFlight = null;
 let folderSelectionRevision = 0;
-const FOLDER_SELECTION_INTENT_KEY = "minimalNewTabFolderSelectionIntent";
+const folderSelectionJournal = createFolderSelectionJournal(createId);
 let pendingLinkEmoji = "";
 let linkIconPreviewTimer = null;
 let linkIconPreviewEpoch = 0;
@@ -221,6 +223,7 @@ const elements = {
   singleKeyShortcuts: document.getElementById("singleKeyShortcuts"),
   resetBackgroundButton: document.getElementById("resetBackgroundButton"),
   exportBackupButton: document.getElementById("exportBackupButton"),
+  chooseBackupButton: document.getElementById("chooseBackupButton"),
   importBackupInput: document.getElementById("importBackupInput"),
   importSelectedFile: document.getElementById("importSelectedFile"),
   importPreview: document.getElementById("importPreview"),
@@ -270,6 +273,16 @@ function scheduleSyncRefresh() {
 async function init() {
   const result = await storageService.load(defaultState);
   state = normalizeState(result.state);
+  if (result.ok && result.writable) {
+    const pending = folderSelectionJournal.pending();
+    if (pending && getVisibleFolderIds(state).includes(pending.folderId)) {
+      state.selectedFolderId = pending.folderId;
+      pendingFolderSelection = { ...pending, revision: ++folderSelectionRevision };
+      scheduleFolderSelectionSave(0);
+    } else if (pending) {
+      folderSelectionJournal.finish(pending.intent); // deleted folder or hidden All
+    }
+  }
   if (!result.ok && result.source === "read-error") {
     showAppStatus(t("storageReadWarning"));
   } else if (!result.writable) {
@@ -578,6 +591,7 @@ function bindEvents() {
     button.addEventListener("keydown", handleSettingsTabKeydown);
   });
   elements.exportBackupButton.addEventListener("click", exportBackup);
+  elements.chooseBackupButton?.addEventListener("click", () => elements.importBackupInput.click());
   elements.importBackupInput.addEventListener("change", loadImportFile);
   elements.confirmImportButton.addEventListener("click", confirmImport);
   elements.cancelImportButton?.addEventListener("click", resetImportState);
@@ -626,20 +640,8 @@ function bindEvents() {
       event.preventDefault();
       return;
     }
-    if (
-      openLink && pendingFolderSelection && event.button === 0 &&
-      !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey
-    ) {
-      event.preventDefault();
-      // Finish the pending selection before this new-tab page navigates away.
-      // A slow or unavailable sync service must not trap the user on this page.
-      await Promise.race([
-        persistFolderSelection(),
-        new Promise((resolve) => window.setTimeout(resolve, 500))
-      ]).catch(() => {});
-      window.location.assign(openLink.href);
-      return;
-    }
+    // Let the anchor navigate natively. If pagehide cannot finish the sync
+    // write, the next Minimal Tab replays only the local folder choice.
 
     const editButton = event.target.closest("[data-edit-link]");
     if (editButton) {
@@ -892,26 +894,11 @@ function selectFolder(folderId, { saveImmediately = false } = {}) {
   if (folderId === state.selectedFolderId && !saveImmediately) return;
 
   state.selectedFolderId = folderId;
-  pendingFolderSelection = { intent: claimFolderSelectionIntent(), folderId, revision: ++folderSelectionRevision };
+  pendingFolderSelection = { intent: folderSelectionJournal.claim(folderId), folderId, revision: ++folderSelectionRevision };
   renderFolders();
   renderLinks();
   elements.content.scrollTop = 0;
   scheduleFolderSelectionSave(saveImmediately ? 0 : FOLDER_SELECTION_SAVE_DELAY_MS);
-}
-
-function claimFolderSelectionIntent() {
-  // This is same-profile coordination, not user data. A synchronous token
-  // orders actual input across tabs without clocks, network writes or waiting
-  // for the debounced save. An old tab's cached folder is not an input order.
-  const intent = createId();
-  try { localStorage.setItem(FOLDER_SELECTION_INTENT_KEY, intent); return intent; }
-  catch { return null; } // Storage restrictions must not disable navigation.
-}
-
-function isLatestFolderSelection(intent) {
-  if (!intent) return true;
-  try { return localStorage.getItem(FOLDER_SELECTION_INTENT_KEY) === intent; }
-  catch { return true; }
 }
 
 function scheduleFolderSelectionSave(delay = FOLDER_SELECTION_SAVE_DELAY_MS) {
@@ -945,7 +932,7 @@ async function persistFolderSelection() {
 async function persistFolderSelectionSnapshot(pending) {
   const result = await storageService.update(defaultState, (latestState) => {
     latestState = normalizeFolderNavigation(latestState);
-    if (!isLatestFolderSelection(pending.intent)) return latestState;
+    if (!folderSelectionJournal.canApply(pending)) return latestState;
     const folderExists = getVisibleFolderIds(latestState).includes(pending.folderId);
     if (folderExists) latestState.selectedFolderId = pending.folderId;
     return latestState;
@@ -981,6 +968,7 @@ async function persistFolderSelectionSnapshot(pending) {
 function clearPendingFolderSelection() {
   if (folderSelectionSaveTimer !== null) window.clearTimeout(folderSelectionSaveTimer);
   folderSelectionSaveTimer = null;
+  folderSelectionJournal.finish(pendingFolderSelection?.intent);
   pendingFolderSelection = null;
 }
 
@@ -1422,7 +1410,7 @@ function createLinkCard(link) {
   text.append(title, host);
   openLink.append(favicon, text);
   actions.append(edit);
-  card.append(dragButton, openLink, actions);
+  card.append(openLink, dragButton, actions);
 
   return {
     card,
@@ -2136,8 +2124,9 @@ async function exportBackup() {
 async function loadImportFile(event) {
   return trackUpdateOperation(async () => {
     const file = event.target.files?.[0];
-    clearImportPreviewState();
     if (!file) return;
+    const epoch = ++importFileEpoch;
+    clearImportPreviewState();
 
     if (file.size > MAX_BACKUP_BYTES) {
       elements.importBackupInput.value = "";
@@ -2149,48 +2138,85 @@ async function loadImportFile(event) {
     try {
       contents = await file.text();
     } catch {
-      resetImportState();
-      showImportError(t("fileReadError"));
+      if (epoch === importFileEpoch) {
+        resetImportState();
+        showImportError(t("fileReadError"));
+      }
       return;
     }
 
-    resetImportState();
+    if (epoch !== importFileEpoch) return;
+    // Release the input only after reading it, for same-file retries. Never
+    // clear a newer selection if this earlier File finished reading last.
+    elements.importBackupInput.value = "";
     const result = parseBackupText(contents);
     if (!result.ok) {
       showImportError(getImportErrorMessage(result.error));
       return;
     }
 
+    const current = await storageService.readForExport(defaultState);
+    if (epoch !== importFileEpoch) return;
+    if (!current.ok) {
+      showImportError(t("storageReadWarning"));
+      return;
+    }
     pendingImport = { ...result, fileName: file.name };
+    if (elements.chooseBackupButton) elements.chooseBackupButton.textContent = t("changeJsonFile");
     elements.importSelectedFile.textContent = t("importSelectedFile", [pendingImport.fileName]);
     elements.importSelectedFile.hidden = false;
     elements.importPreviewDate.textContent = new Intl.DateTimeFormat(uiLocale, {
       dateStyle: "medium",
       timeStyle: "short"
     }).format(new Date(result.preview.createdAt));
-    elements.importPreviewSites.textContent = String(result.preview.siteCount);
-    elements.importPreviewFolders.textContent = String(result.preview.folderCount);
+    updateImportComparison(pendingImport, current.state);
     elements.importPreview.hidden = false;
     elements.confirmImportButton.hidden = false;
     elements.cancelImportButton.hidden = false;
   });
 }
 
+function updateImportComparison(entry, current) {
+  entry.previous = { links: current.links, folders: current.folders };
+  const count = (before, after) => t("importCountComparison", [String(before), String(after)]);
+  elements.importPreviewSites.textContent = count(current.links.length, entry.preview.siteCount);
+  elements.importPreviewFolders.textContent = count(
+    current.folders.filter(folder => folder.id !== ROOT_FOLDER_ID).length, entry.preview.folderCount
+  );
+}
+
 async function confirmImport() {
   if (!pendingImport) return;
 
-  const importedData = pendingImport.data;
+  const entry = pendingImport;
+  const importedData = entry.data;
+  let changed = false;
   elements.confirmImportButton.disabled = true;
+  setImportPickerBusy(true);
   const saved = await commitStateChange(
-    (latestState) =>
-      normalizeState({
+    (latestState) => {
+      if (pendingImport !== entry) throw new Error("Import cancelled");
+      // Compare inside the same mutation lock that performs replacement. A
+      // concurrent edit with unchanged counts still needs a fresh confirmation.
+      if (!sameStorageValue(entry.previous.links, latestState.links) ||
+          !sameStorageValue(entry.previous.folders, latestState.folders)) {
+        changed = true;
+        updateImportComparison(entry, latestState);
+        throw new Error("Collection changed since import preview");
+      }
+      return normalizeState({
         ...buildImportedState(latestState, importedData),
         shortcutsEnabled: latestState.shortcutsEnabled,
         showAllFolder: latestState.showAllFolder
-      }),
-    { selectsFolder: true, replaceCollection: true, onError: result => showImportError(getStorageSaveWarning(result, "importSaveError")) }
+      });
+    },
+    { selectsFolder: true, replaceCollection: true, onError: result => {
+      if (pendingImport === entry) showImportError(changed ? t("importCollectionChanged") : getStorageSaveWarning(result, "importSaveError"));
+    } }
   );
+  if (pendingImport !== entry) return;
   elements.confirmImportButton.disabled = false;
+  setImportPickerBusy(false);
 
   if (!saved) return;
 
@@ -2199,12 +2225,20 @@ async function confirmImport() {
 }
 
 function resetImportState() {
+  importFileEpoch++;
   elements.importBackupInput.value = "";
   clearImportPreviewState();
 }
 
+function setImportPickerBusy(busy) {
+  if (elements.chooseBackupButton) elements.chooseBackupButton.disabled = busy;
+  if (elements.cancelImportButton) elements.cancelImportButton.disabled = busy;
+}
+
 function clearImportPreviewState() {
   pendingImport = null;
+  if (elements.chooseBackupButton) elements.chooseBackupButton.textContent = t("chooseJsonFile");
+  setImportPickerBusy(false);
   elements.importSelectedFile.textContent = "";
   elements.importSelectedFile.hidden = true;
   elements.importPreview.hidden = true;
@@ -2361,19 +2395,19 @@ function resolveDeleteConfirmation(confirmed) {
 
 async function commitStateChange(transform, options = {}) {
   return trackUpdateOperation(async () => {
-    const selectionIntent = options.selectsFolder ? claimFolderSelectionIntent() : null;
+    const selectionIntent = options.selectsFolder ? folderSelectionJournal.claim() : null;
     let observedSelectionRevision = null;
     const result = await storageService.update(defaultState, async (latestState) => {
       latestState = normalizeFolderNavigation(latestState);
       const pending = pendingFolderSelection;
       observedSelectionRevision = pending?.revision ?? null;
-      if (pending && isLatestFolderSelection(pending.intent) && getVisibleFolderIds(latestState).includes(pending.folderId)) {
+      if (pending && folderSelectionJournal.canApply(pending) && getVisibleFolderIds(latestState).includes(pending.folderId)) {
         latestState.selectedFolderId = pending.folderId;
       }
       const previousFolderId = latestState.selectedFolderId;
       const transformed = await transform(latestState);
       const candidate = transformed === undefined ? latestState : transformed;
-      if (options.selectsFolder && !isLatestFolderSelection(selectionIntent)) {
+      if (options.selectsFolder && !folderSelectionJournal.owns(selectionIntent)) {
         candidate.selectedFolderId = previousFolderId;
       }
       return normalizeFolderNavigation(candidate);

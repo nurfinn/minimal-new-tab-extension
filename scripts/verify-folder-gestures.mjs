@@ -32,7 +32,7 @@ const report = { output, checks: [], limitations: [
   'Firefox is tested over localhost, not as a signed installed add-on. No personal browser or published package is changed.',
 ] };
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.js': 'text/javascript',
-  '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json' };
+  '.css': 'text/css', '.png': 'image/png', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.json': 'application/json' };
 const server = createServer(async (request, response) => {
   try {
     const path = resolve(output, `.${decodeURIComponent(new URL(request.url, 'http://localhost').pathname)}`);
@@ -579,8 +579,10 @@ async function run(browserName, build) {
       assert.equal(await selected(), 'work');
       assert.equal(syncArea.commits, before);
     });
-    await check('storage write/read failures keep navigation responsive and preserve saved data', async () => {
+    await check('read/write failures preserve saved data; reload resumes the latest pending swipe', async () => {
       for (const flag of ['failSet', 'failGet']) {
+        const confirmed = (await service.load(seed)).state;
+        assert.equal(confirmed.selectedFolderId, 'work');
         await page.locator('.content').evaluate((el) => { el.scrollTop = 240; });
         const before = structuredClone(syncArea.data);
         syncArea[flag] = true;
@@ -592,7 +594,12 @@ async function run(browserName, build) {
         assert.deepEqual(syncArea.data, before);
         syncArea[flag] = false;
         await page.reload();
+        await expectFolder('empty');
+        await settleSelection();
+        assert.deepEqual((await service.load(seed)).state, { ...confirmed, selectedFolderId: 'empty' });
+        await page.locator('[data-folder="work"]').click();
         await expectFolder('work');
+        await settleSelection();
       }
     });
     await check('a quota failure does not trap navigation and the next gesture can save', async () => {
@@ -628,7 +635,7 @@ async function run(browserName, build) {
       syncArea.readDelay = 0;
       assert.equal(syncArea.commits - before, 1);
     });
-    await check('failed manifest write keeps the prior saved folder without blocking navigation', async () => {
+    await check('a failed selection write keeps confirmed data and retries the pending folder on reload', async () => {
       await settleSelection();
       await page.locator('.content').evaluate((el) => { el.scrollTop = 180; });
       const before = (await service.load(seed)).state;
@@ -640,7 +647,9 @@ async function run(browserName, build) {
       assert.deepEqual((await service.load(seed)).state, before);
       syncArea.failManifest = false;
       await page.reload();
-      await expectFolder('extra-0');
+      await expectFolder('empty');
+      await settleSelection();
+      assert.deepEqual((await service.load(seed)).state, { ...before, selectedFolderId: 'empty' });
     });
     await check('refreshes folder order and keeps sites added by another tab', async () => {
       await page.locator('[data-folder="all"]').click();

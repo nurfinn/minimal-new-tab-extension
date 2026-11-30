@@ -366,13 +366,9 @@ test('delegates persistence to the isolated sync storage service', () => {
     /import\s*\{[^}]*\bcreateStorageService\b[^}]*\}\s*from\s*["']\.\/storage-service\.mjs["']\s*;/s,
   );
   assert.match(script, /const\s+storageService\s*=\s*createStorageService\s*\(/);
-  // Only a same-profile input-order token may use synchronous localStorage.
-  // User data and all collection persistence still belong to storageService.
-  const claimIntent = getCssBlock(script, /function\s+claimFolderSelectionIntent\s*\(\s*\)/);
-  const checkIntent = getCssBlock(script, /function\s+isLatestFolderSelection\s*\(\s*intent\s*\)/);
-  assert.match(claimIntent, /localStorage\.setItem\(FOLDER_SELECTION_INTENT_KEY, intent\)/);
-  assert.match(checkIntent, /localStorage\.getItem\(FOLDER_SELECTION_INTENT_KEY\)/);
-  assert.doesNotMatch(script.replace(claimIntent, "").replace(checkIntent, ""), /\blocalStorage\b/);
+  // Only the isolated navigation journal may access synchronous local storage.
+  // The collection still belongs exclusively to the storage service.
+  assert.doesNotMatch(script, /\blocalStorage\b/);
   assert.doesNotMatch(script, /\bchrome\.storage\b/);
   assert.doesNotMatch(script, /\b(?:chunk|generation|backupManifest|SyncManifest)\b/i);
   assert.match(
@@ -645,7 +641,7 @@ test('commits a background against the latest state and closes only on success',
 test('uses the supplied bundled image as the first-install background', () => {
   assert.match(
     script,
-    /background\s*:\s*\{\s*type\s*:\s*["']image["']\s*,\s*value\s*:\s*["']images\/default-background\.png["']\s*,\s*overlay\s*:\s*0\s*,\s*overlayColor\s*:\s*["']#17122b["']/,
+    /background\s*:\s*\{\s*type\s*:\s*["']image["']\s*,\s*value\s*:\s*["']images\/default-background\.webp["']\s*,\s*overlay\s*:\s*0\s*,\s*overlayColor\s*:\s*["']#17122b["']/,
   );
   assert.doesNotMatch(
     script,

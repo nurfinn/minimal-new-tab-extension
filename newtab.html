@@ -27,7 +27,7 @@
               <path d="M12 5v14M5 12h14"></path>
             </svg>
           </button>
-          <button class="icon-button" id="addFolderButton" data-i18n-title="createFolderShortcut" data-i18n-aria-label="createFolder" aria-keyshortcuts="F" type="button" title="Create folder — F" aria-label="Create folder">
+          <button class="icon-button" id="addFolderButton" data-i18n-title="createFolderShortcut" data-i18n-aria-label="createFolder" aria-keyshortcuts="F" type="button" title="Manage folders — F" aria-label="Manage folders">
             <svg class="icon" aria-hidden="true" viewBox="0 0 24 24">
               <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5H10l2 2h6.5A2.5 2.5 0 0 1 21 9.5v7A2.5 2.5 0 0 1 18.5 19h-13A2.5 2.5 0 0 1 3 16.5z"></path>
               <path d="M12 11v5M9.5 13.5h5"></path>
@@ -274,10 +274,8 @@
                   <h3 data-i18n="importTitle">Import</h3>
                   <p data-i18n="importDescription">Import replaces the current sites and folders. The background settings stay unchanged.</p>
                 </div>
-                <label class="file-field backup-file-field">
-                  <span data-i18n="chooseJsonFile">Choose a JSON file</span>
-                  <input id="importBackupInput" accept="application/json,.json" aria-describedby="importSelectedFile importError" type="file">
-                </label>
+                <button class="text-button" id="chooseBackupButton" type="button" aria-describedby="importSelectedFile importError" data-i18n="chooseJsonFile">Choose a JSON file</button>
+                <input id="importBackupInput" accept="application/json,.json" type="file" hidden>
                 <p class="file-selection backup-selected-file" id="importSelectedFile" role="status" hidden></p>
               </article>
 
