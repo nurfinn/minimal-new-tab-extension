@@ -4,7 +4,7 @@ The core format stays at storage version 1. The protected emoji/visibility layer
 
 ## Failed writes
 
-Before staging, the writer records its chunk keys in a local recovery journal (`minimalNewTabPendingSyncWrites`). On the next mutation, including after a restart, it reads fresh sync heads under the mutation lock. Only locally owned chunks that are not referenced by valid heads or retained core feature markers can be removed. Unknown, incomplete or future metadata prevents cleanup; foreign staging is retained.
+Before staging, the writer records both new chunk keys and the known chunks whose references may be retired by publication in a local recovery journal (`minimalNewTabPendingSyncWrites`). This applies to normal saves as well as compaction. On the next mutation, including after a restart, it reads fresh sync heads under the mutation lock. Only known chunks that are not referenced by valid heads or retained core feature markers can be removed. Unknown, incomplete or future metadata prevents cleanup; foreign staging is retained.
 
 The journal contains storage key names, not a second copy of the user's sites. Failure to read/write it stops a new mutation; failure to remove completed bookkeeping does not turn a confirmed save into a failure. Existing local wallpaper records are unchanged by the journal.
 
@@ -19,6 +19,10 @@ If the candidate fits this admission budget but an obsolete third recovery gener
 Core-only 1.6 collections can retire redundant recovery generations before their first protected-feature write. Compaction verifies that the feature layer is genuinely absent and omits feature-head writes in that case; unknown feature metadata is not treated as absence.
 
 If core manifests exist but no referenced generation is readable, the loader returns an unsuccessful, read-only fallback. Standard first-install sites may still be displayed, but they are not a confirmed backup and cannot overwrite the unreadable collection. Genuinely empty storage remains writable and exportable.
+
+Export reads the last confirmed collection under the same queue and lock as edits, without forcing a pending folder choice, bootstrapping features, or migrating local legacy data. Failed reads, invalid legacy records, or orphaned chunks without a confirmed collection must not produce a download of default sites. When reducing a local legacy collection, the writer applies the edit before checking capacity and keeps the original until the replacement has been verified.
+
+Folder navigation itself does not require storage capacity: if the current choice cannot fit, it remains visible in that tab with a warning, but is not retried and does not block a Chrome update. A transient storage error still retries the latest selection.
 
 An existing oversized collection may need a sufficiently large reduction to fit alongside its previous snapshot; the sole valid snapshot is never deleted to make room. This is a sync storage limit, not an import-file limit (backup files remain bounded to 1 MiB).
 

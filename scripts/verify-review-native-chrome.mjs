@@ -134,6 +134,32 @@ try {
       assert.deepEqual(backup.data.links.map(site => site.title), ["Gamma", "Alpha", "Beta"]);
     } finally { await peer.close(); }
   });
+  await check("over-capacity legacy data exports intact and a reduced backup restores on reload", async () => {
+    const legacy = { ...seed, links: Array.from({ length: 500 }, (_, i) => ({
+      id: `legacy-${i}`, title: `Example ${i}`, url: `https://example.com/${i}`, folderId: "work"
+    })) };
+    await page.evaluate(async legacy => {
+      await chrome.storage.sync.clear();
+      await chrome.storage.local.set({ minimalNewTabState: legacy });
+    }, legacy);
+    await page.reload();
+    await page.locator('[data-edit-link="legacy-0"]').waitFor({ state: "attached" });
+    await page.locator("#settingsButton").click();
+    await page.locator("#backupSettingsTab").click();
+    const pending = page.waitForEvent("download");
+    await page.locator("#exportBackupButton").click();
+    const backup = JSON.parse(await readFile(await (await pending).path(), "utf8"));
+    assert.deepEqual(backup.data.links, legacy.links);
+    assert.deepEqual(await page.evaluate(() => chrome.storage.sync.get(null)), {});
+    assert.deepEqual(await page.evaluate(async () => (await chrome.storage.local.get("minimalNewTabState")).minimalNewTabState), legacy);
+    backup.data.links = backup.data.links.slice(0, 20);
+    await page.locator("#importBackupInput").setInputFiles({ name: "reduced.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(backup)) });
+    await page.locator("#confirmImportButton").click();
+    await page.locator("#importPreview").waitFor({ state: "hidden" });
+    await page.reload();
+    assert.deepEqual((await load()).links, backup.data.links);
+    assert.deepEqual(await page.evaluate(() => chrome.storage.local.get("minimalNewTabState")), {});
+  });
 } finally {
   await context.close();
   await writeFile(join(output, "report.json"), JSON.stringify(report, null, 2));

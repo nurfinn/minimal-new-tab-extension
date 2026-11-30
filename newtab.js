@@ -922,8 +922,14 @@ async function persistFolderSelectionSnapshot(pending) {
 
   if (!result.ok) {
     if (pendingFolderSelection?.revision === pending.revision) {
-      showAppStatus(getStorageSaveWarning(result));
-      scheduleFolderSelectionSave(FOLDER_SELECTION_RETRY_DELAY_MS);
+      if (result.error === "capacity-exceeded") {
+        // Keep navigation usable in this tab; retrying the same bytes cannot free space.
+        clearPendingFolderSelection();
+        showAppStatus(t("folderSelectionCapacityWarning"));
+      } else {
+        showAppStatus(getStorageSaveWarning(result));
+        scheduleFolderSelectionSave(FOLDER_SELECTION_RETRY_DELAY_MS);
+      }
     }
     return pending.revision;
   }
@@ -1057,6 +1063,9 @@ async function saveFolderRename(folderId, value) {
   }
 
   savingFolderRenameId = folderId;
+  const isCurrentEditor = () => elements.folderDialog.open && renamingFolderId === folderId && renameInput?.isConnected;
+  const selection = renameInput && [renameInput.selectionStart, renameInput.selectionEnd, renameInput.selectionDirection];
+  let retryEditor = false;
   setFolderRenameControlsDisabled(folderId, true);
 
   try {
@@ -1067,15 +1076,16 @@ async function saveFolderRename(folderId, value) {
         latestState.folders = latestResult.folders;
         return latestState;
       },
-      { onError: result => showFieldError(elements.folderFormError, getStorageSaveWarning(result)) }
+      { onError: result => {
+        if (isCurrentEditor()) showFieldError(elements.folderFormError, getStorageSaveWarning(result));
+      } }
     );
     if (!saved) {
-      renamingFolderId = folderId;
-      requestFolderRenameFocus(folderId, "input");
-      renderFolderList();
+      retryEditor = true;
       return false;
     }
 
+    if (!isCurrentEditor()) return true;
     clearFieldError(elements.folderFormError);
     renamingFolderId = null;
     folderRenameFocusRequest = null;
@@ -1087,6 +1097,10 @@ async function saveFolderRename(folderId, value) {
   } finally {
     savingFolderRenameId = null;
     setFolderRenameControlsDisabled(folderId, false);
+    if (retryEditor && isCurrentEditor()) {
+      renameInput.focus({ preventScroll: true });
+      renameInput.setSelectionRange(...selection);
+    }
   }
 }
 
@@ -2065,13 +2079,9 @@ async function exportBackup() {
     elements.exportBackupButton.disabled = true;
     elements.exportBackupButton.setAttribute("aria-busy", "true");
     try {
-      await persistFolderSelection();
-      // load shares the storage queue/lock with writes, including a save from a
-      // dialog that has since closed. Never export a stale tab's cached state.
-      const snapshot = await storageService.load(defaultState);
-      if (!snapshot.ok || (snapshot.source === "defaults" && !snapshot.writable)) {
-        throw new Error("Could not read a confirmed backup snapshot");
-      }
+      // Wait for queued saves, but exporting must not trigger a write or migration.
+      const snapshot = await storageService.readForExport(defaultState);
+      if (!snapshot.ok) throw new Error("Could not read a confirmed backup snapshot");
       const contents = serializeBackup(snapshot.state);
       const blob = new Blob([contents], { type: "application/json;charset=utf-8" });
       const objectUrl = URL.createObjectURL(blob);

@@ -123,25 +123,38 @@ export function createStorageService({
         const loaded = await withMutationLock(() => loadSnapshot(defaultState));
         if (loaded.error !== "lock-failed") return loaded;
         // Reading is safe without the lock; bootstrap and migration writes are not.
-        const readOnly = await loadSnapshot(defaultState, false);
+        const readOnly = await loadSnapshot(defaultState, { allowWrites: false });
         writable = false;
         return { ...readOnly, ok: false, writable: false, error: "lock-failed" };
       });
     },
 
+    readForExport(defaultState) {
+      return enqueueSave(() => withMutationLock(async () => {
+        const snapshot = await loadSnapshot(defaultState, { allowWrites: false });
+        if (!snapshot.ok) return { ok: false, error: snapshot.error ?? "read-failed" };
+        // With no readable head, in-flight chunks are not proof of an empty installation.
+        if (snapshot.source === "defaults" && (!snapshot.writable || Object.keys(lastStored).some(key =>
+          key.startsWith(STORAGE_KEYS.chunkPrefix) || key.startsWith(FEATURE_KEYS.chunkPrefix)))) {
+          return { ok: false, error: "invalid-data" };
+        }
+        return { ok: true, state: snapshot.state };
+      }));
+    },
+
     save(state) {
       const snapshot = structuredClone(state);
       return enqueueSave(() => withMutationLock(async () => {
-        const loaded = await loadSnapshot(snapshot);
+        const loaded = await loadSnapshot(snapshot, { migrateLegacy: false });
         if (!loaded.ok || !loaded.writable) return { ok: false, changed: false, error: "storage-unavailable" };
-        return saveSnapshot(snapshot);
+        return saveLoadedSnapshot(snapshot, loaded.source);
       }));
     },
 
     update(defaultState, transform) {
       return enqueueSave(() =>
         withMutationLock(async () => {
-          const loaded = await loadSnapshot(defaultState);
+          const loaded = await loadSnapshot(defaultState, { migrateLegacy: false });
           if (!loaded.ok || !loaded.writable) {
             return {
               ok: false,
@@ -165,7 +178,7 @@ export function createStorageService({
             };
           }
 
-          const result = await saveSnapshot(candidate);
+          const result = await saveLoadedSnapshot(candidate, loaded.source);
           return {
             ...result,
             state: structuredClone(result.ok ? candidate : loaded.state)
@@ -175,7 +188,7 @@ export function createStorageService({
     }
   };
 
-  async function loadSnapshot(defaultState, allowWrites = true) {
+  async function loadSnapshot(defaultState, { allowWrites = true, migrateLegacy = allowWrites } = {}) {
       const safeDefaults = structuredClone(defaultState);
       if (!syncArea) {
         writable = false;
@@ -253,12 +266,12 @@ export function createStorageService({
         };
         if (allowWrites && pendingBootstrap && writable) {
           // The mutation lock is already held. Reread rather than publishing a stale first observation.
-          const fresh = await loadSnapshot(safeDefaults, false);
+          const fresh = await loadSnapshot(safeDefaults, { allowWrites: false });
           if (!fresh.ok || !fresh.writable || !pendingBootstrap) return fresh;
           try {
             await bootstrapFeatures();
             retryInitialFeatures = false;
-            return await loadSnapshot(safeDefaults, false);
+            return await loadSnapshot(safeDefaults, { allowWrites: false });
           } catch (error) {
             retryInitialFeatures = true;
             writable = false;
@@ -289,7 +302,7 @@ export function createStorageService({
         writable = false;
         return { ok: false, writable: false, source: "defaults", error: "invalid-data", state: safeDefaults };
       }
-      const migration = await migrateLegacyState(safeDefaults, allowWrites);
+      const migration = await migrateLegacyState(safeDefaults, migrateLegacy);
       if (migration) return migration;
       return { ok: true, writable: true, source: "defaults", state: safeDefaults };
   }
@@ -379,7 +392,7 @@ export function createStorageService({
         await compactRecoveryHeads();
       }
       checkWriteBudget(stages);
-      await rememberPendingChunks([...chunkKeys, ...(feature?.descriptor.chunkKeys ?? [])]);
+      await journalPublication([...chunkKeys, ...(feature?.descriptor.chunkKeys ?? [])]);
       await stageBackground(preparedBackground);
       if (feature) feature.descriptor.chunkKeys.forEach(key => ownedFeatureChunks.add(key));
       for (const items of stages) await syncArea.set(items);
@@ -458,6 +471,13 @@ export function createStorageService({
     await writePendingJournal();
   }
 
+  // A published head may be the last reference proving an old chunk's ownership.
+  // Journal it before either head moves; cleanup rechecks live references before removal.
+  function journalPublication(staging = []) {
+    const existing = [...ownedCoreChunks, ...ownedFeatureChunks].filter(key => isOwnedChunkKey(key) && Object.hasOwn(lastStored, key));
+    return rememberPendingChunks([...existing, ...staging]);
+  }
+
   async function writePendingJournal() {
     if (!localArea) return;
     if (!pendingJournalReadable) throw new Error("Recovery journal could not be read safely");
@@ -523,6 +543,7 @@ export function createStorageService({
   async function compactRecoveryHeads() {
     const stored = await syncArea.get(null);
     assertSameHeads(lastStored, stored);
+    lastStored = stored;
     const current = lastValidManifest?.active;
     const read = readGeneration(stored, current);
     const features = lastFeatureDescriptor ? readFeatureGeneration(stored, lastFeatureDescriptor) : null;
@@ -538,7 +559,7 @@ export function createStorageService({
     // partial rejection, stop before removal; at least the current copy remains.
     // Remember retiring generations before removing their references so a
     // restarted service can finish cleanup after a readback/remove failure.
-    await rememberPendingChunks([...ownedCoreChunks, ...ownedFeatureChunks].filter(key => Object.hasOwn(stored, key)));
+    await journalPublication();
     await syncArea.set(backups);
     await syncArea.set(heads);
     const verified = await syncArea.get(null);
@@ -699,7 +720,7 @@ export function createStorageService({
     }
   }
 
-  async function migrateLegacyState(defaultState, allowWrites = true) {
+  async function migrateLegacyState(defaultState, publish) {
     if (!localArea) return null;
 
     let legacy;
@@ -708,7 +729,8 @@ export function createStorageService({
       legacy = stored[STORAGE_KEYS.legacyState];
     } catch (error) {
       warn(logger, "Не удалось прочитать данные предыдущей версии.", error);
-      return null;
+      writable = false;
+      return { ok: false, writable: false, source: "read-error", error: "read-failed", state: defaultState };
     }
     if (legacy === undefined) return null;
 
@@ -717,28 +739,34 @@ export function createStorageService({
       migratedState = normalizeLegacyState(legacy, defaultState);
     } catch (error) {
       warn(logger, "Данные предыдущей версии повреждены.", error);
-      return null;
+      writable = false;
+      return { ok: false, writable: false, source: "legacy", error: "invalid-data", state: defaultState };
     }
 
-    if (!allowWrites) return { ok: true, writable: false, source: "legacy", state: migratedState };
+    // A mutation can shrink a collection that would not fit before applying its edit.
+    if (!publish) return { ok: true, writable: true, source: "legacy", state: migratedState };
 
-    const result = await saveSnapshot(migratedState);
+    const result = await saveLoadedSnapshot(migratedState, "legacy");
     if (!result.ok) {
       return {
         ok: false,
         writable: true,
         source: "migration-error",
+        error: result.error,
         state: migratedState
       };
     }
 
-    try {
-      await localArea.remove(STORAGE_KEYS.legacyState);
-    } catch (error) {
-      warn(logger, "Не удалось удалить данные предыдущей версии.", error);
-    }
-
     return { ok: true, writable: true, source: "migrated", state: migratedState };
+  }
+
+  async function saveLoadedSnapshot(candidate, source) {
+    const result = await saveSnapshot(candidate);
+    if (result.ok && source === "legacy") {
+      try { await localArea.remove(STORAGE_KEYS.legacyState); }
+      catch (error) { warn(logger, "Не удалось удалить данные предыдущей версии.", error); }
+    }
+    return result;
   }
 }
 

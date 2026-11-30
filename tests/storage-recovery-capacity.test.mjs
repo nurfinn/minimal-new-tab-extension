@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createStorageService, STORAGE_KEYS } from "../storage-service.mjs";
 import { estimateSyncUsage, FEATURE_KEYS } from "../feature-generation.mjs";
 import { createStorageService as releasedService } from "./fixtures/published-v1.6/storage-service.mjs";
-import { makeArea, makeState } from "./helpers/feature-storage-fixtures.mjs";
+import { corePayload, makeArea, makeState, seedCore } from "./helpers/feature-storage-fixtures.mjs";
 
 const collection = count => ({ ...makeState({ emoji: "", showAllFolder: true }),
   links: Array.from({ length: count }, (_, i) => ({ id: `site-${i}`, title: `Example ${i}`,
@@ -20,6 +20,89 @@ const core = area => {
   const head = area.data[STORAGE_KEYS.manifest].active;
   return JSON.parse(head.chunkKeys.map(key => area.data[key]).join(""));
 };
+
+for (const interruption of ["backup", "heads", "cleanup"]) {
+  test(`restart after normal publication interruption at ${interruption} reclaims only owned chunks`, async () => {
+    let interrupt = false, hit = false;
+    function stop() { hit = true; throw new Error("Interrupted"); }
+    const area = limitedArea({
+      afterSet(items) {
+        if (interrupt && Object.hasOwn(items, interruption === "backup" ? STORAGE_KEYS.backupManifest : STORAGE_KEYS.manifest)
+          && interruption !== "cleanup") stop();
+      },
+      beforeRemove() { if (interrupt && interruption === "cleanup") stop(); }
+    }), local = makeArea(), state = collection(10);
+    const foreign = { [STORAGE_KEYS.chunkPrefix + "other-device:0"]: "in flight",
+      [FEATURE_KEYS.chunkPrefix + "other-device:0"]: "in flight" };
+    for (const emoji of ["🚀", "🎉"]) {
+      state.links[0].emoji = emoji;
+      assert.equal((await service(area, local).save(state)).ok, true);
+    }
+    Object.assign(area.data, foreign);
+    interrupt = true;
+    state.links[0].emoji = "🌿";
+    await service(area, local).save(state);
+    assert.equal(hit, true);
+    interrupt = false;
+    const expected = interruption === "backup" ? "🎉" : "🌿";
+    assert.equal((await service(area, local).load(state)).state.links[0].emoji, expected);
+    assert.equal((await service(area, local).update(state, draft => { draft.links[0].title = "After restart"; })).ok, true);
+    const referenced = new Set([STORAGE_KEYS.manifest, STORAGE_KEYS.backupManifest, FEATURE_KEYS.manifest, FEATURE_KEYS.backupManifest]
+      .flatMap(key => [area.data[key].active, area.data[key].previous].flatMap(desc => desc?.chunkKeys ?? [])));
+    const remaining = Object.keys(area.data).filter(key => key.startsWith(STORAGE_KEYS.chunkPrefix) || key.startsWith(FEATURE_KEYS.chunkPrefix));
+    assert.deepEqual(new Set(remaining), new Set([...referenced, ...Object.keys(foreign)]));
+    for (const [key, bytes] of Object.entries(foreign)) assert.equal(area.data[key], bytes);
+    const restored = await service(area, local).load(state);
+    assert.equal(restored.state.links[0].emoji, expected);
+    assert.equal(restored.state.links.length, 10);
+    assert.equal(local.data[STORAGE_KEYS.pendingSyncWrites], undefined);
+  });
+}
+
+test("a confirmed backup reads a large local legacy collection without migrating it", async () => {
+  const state = collection(500), sync = limitedArea(), local = makeArea({ [STORAGE_KEYS.legacyState]: state });
+  assert.equal((await service(sync, local).load(collection(0))).source, "migration-error");
+  for (const area of [sync, local]) area.calls.length = 0;
+  const snapshot = await service(sync, local).readForExport(collection(0));
+  assert.equal(snapshot.ok, true);
+  assert.deepEqual(snapshot.state.links, state.links);
+  assert.deepEqual(local.data[STORAGE_KEYS.legacyState], state);
+  for (const area of [sync, local]) assert.ok(area.calls.every(call => call.method === "get"));
+});
+
+test("an oversized local legacy collection can be reduced without replacing it on failure", async () => {
+  const state = collection(500), sync = limitedArea(), local = makeArea({ [STORAGE_KEYS.legacyState]: state });
+  const store = service(sync, local);
+  assert.equal((await store.update(collection(0), draft => { draft.selectedFolderId = "personal"; })).error, "capacity-exceeded");
+  assert.deepEqual(local.data[STORAGE_KEYS.legacyState], state);
+  assert.deepEqual(sync.data, {});
+  assert.equal((await store.update(collection(0), draft => { draft.links = draft.links.slice(0, 25); })).ok, true);
+  assert.equal(local.data[STORAGE_KEYS.legacyState], undefined);
+  assert.deepEqual((await service(sync, local).load(collection(0))).state.links, state.links.slice(0, 25));
+});
+
+test("exporting unmarked inline emoji never bootstraps a feature generation", async () => {
+  const sync = makeArea(), local = makeArea(), state = makeState();
+  await seedCore(sync, corePayload(state));
+  const result = await service(sync, local).readForExport(collection(0));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.state.links, state.links);
+  for (const area of [sync, local]) assert.ok(area.calls.every(call => call.method === "get"));
+});
+
+for (const scenario of ["empty", "unreadable legacy", "invalid legacy", "feature without core", "core chunks without head"]) {
+  test(`read-only export distinguishes ${scenario} from a valid collection`, async () => {
+    const sync = makeArea(scenario === "feature without core" ? { [FEATURE_KEYS.manifest]: {} }
+      : scenario === "core chunks without head" ? { [STORAGE_KEYS.chunkPrefix + "in-flight:0"]: "partial" } : {});
+    const local = makeArea(scenario === "invalid legacy" ? { [STORAGE_KEYS.legacyState]: {} } : {}, {
+      beforeGet(key) { if (scenario === "unreadable legacy" && key === STORAGE_KEYS.legacyState) throw new Error("Local storage unavailable"); }
+    });
+    const result = await service(sync, local).readForExport(collection(2));
+    assert.equal(result.ok, scenario === "empty");
+    if (result.ok) assert.equal(result.state.links.length, 2);
+    for (const area of [sync, local]) assert.ok(area.calls.every(call => call.method === "get"));
+  });
+}
 
 test("failed staged writes remain recoverable after repeated restarts", async () => {
   let fail = false;

@@ -40,6 +40,9 @@ const seed = () => ({ selectedFolderId: "all", showAllFolder: true, shortcutsEna
   links: [{ id: "alpha", title: "Alpha", url: "https://example.com/alpha", folderId: "work" },
     { id: "beta", title: "Beta", url: "https://example.org/beta", folderId: "personal" }],
   background: { type: "image", value: "images/default-background.png", overlay: 0, overlayColor: "#17122b" } });
+const largeLegacy = () => ({ ...seed(), links: Array.from({ length: 500 }, (_, i) => ({
+  id: `site-${i}`, title: `Example ${i}`, url: `https://example.com/${i}`, folderId: "work"
+})) });
 
 try {
   for (const platform of ["chrome", "firefox"]) {
@@ -78,7 +81,7 @@ try {
         await p.locator('[data-edit-link="alpha"]').waitFor({ state: "attached" });
         return p;
       }
-      return { context, page, service, errors, sync, faults,
+      return { context, page, service, errors, sync, local, faults,
         current: async () => (await service.load(seed())).state,
         hold() { held = false; let release; const promise = new Promise(resolve => { release = resolve; }); gate = { promise, release }; },
         held: () => until(() => held),
@@ -165,6 +168,38 @@ try {
         await p.locator('[data-save-folder-rename="work"]').click();
         await until(async () => (await f.current()).folders.find(x => x.id === "work").name === "Work draft");
       });
+      await check("forms", "failed inline rename restores focus and a keyboard-only retry", async f => {
+        const p = await f.page();
+        await p.locator("#addFolderButton").click();
+        await p.locator('[data-rename-folder="work"]').click();
+        const input = p.locator('[data-folder-rename-input="work"]');
+        await input.fill("Work draft");
+        await input.evaluate(node => node.setSelectionRange(2, 6));
+        f.faults.write = true;
+        await p.keyboard.press("Enter");
+        await p.locator("#folderFormError").waitFor({ state: "visible" });
+        assert.deepEqual(await input.evaluate(node => [node.value, node.disabled, document.activeElement === node, node.selectionStart, node.selectionEnd]),
+          ["Work draft", false, true, 2, 6]);
+        f.faults.write = false;
+        await p.keyboard.press("Enter");
+        await until(async () => (await f.current()).folders.find(x => x.id === "work").name === "Work draft");
+      });
+      await check("forms", "a rejected rename cannot refocus or mark a reopened folder dialog", async f => {
+        const p = await f.page();
+        await p.locator("#addFolderButton").click();
+        await p.locator('[data-rename-folder="work"]').click();
+        await p.locator('[data-folder-rename-input="work"]').fill("Old draft");
+        f.hold();
+        await p.keyboard.press("Enter"); await f.held();
+        await p.locator("#folderDialog .modal-header [data-close]").click();
+        await p.locator("#addFolderButton").click();
+        await p.locator("#folderName").fill("New folder draft");
+        f.faults.write = true; f.release();
+        await f.settled(p, f.failed);
+        assert.equal(await p.locator("#folderFormError").isVisible(), false);
+        assert.equal(await p.locator("#folderName").evaluate(n => document.activeElement === n), true);
+        assert.equal(await p.locator("#folderName").inputValue(), "New folder draft");
+      });
       await check("backups", "export reads changes already saved by a different tab", async f => {
         const oldPage = await f.page(), newPage = await f.page();
         await newPage.locator("#addLinkButton").click();
@@ -191,6 +226,19 @@ try {
         await p.locator("#importError").waitFor({ state: "visible" });
         assert.equal(downloads.length, 0);
         assert.equal(await p.locator("#exportBackupButton").isEnabled(), true);
+      });
+      await check("backups", "a 500-site local legacy collection exports without writing or migrating", async f => {
+        const p = await f.page(), legacy = largeLegacy();
+        f.sync.data = {};
+        f.local.data = { [STORAGE_KEYS.legacyState]: structuredClone(legacy) };
+        await p.locator("#settingsButton").click();
+        await p.locator("#backupSettingsTab").click();
+        for (const area of [f.sync, f.local]) area.calls.length = 0;
+        const [download] = await Promise.all([p.waitForEvent("download", { timeout: 5000 }), p.locator("#exportBackupButton").click()]);
+        const backup = JSON.parse(await readFile(await download.path(), "utf8"));
+        assert.deepEqual(backup.data.links, legacy.links);
+        assert.deepEqual(f.local.data[STORAGE_KEYS.legacyState], legacy);
+        for (const area of [f.sync, f.local]) assert.ok(area.calls.every(call => call.method === "get"));
       });
       await check("backups", "incomplete legacy data cannot be exported as a successful default backup", async f => {
         const p = await f.page(), legacy = makeArea();
@@ -238,6 +286,34 @@ try {
         await second.locator('[data-folder="personal"]').click(); await idle(second);
         assert.equal((await f.current()).selectedFolderId, "personal");
         assert.equal(await second.locator('[data-folder][aria-pressed="true"]').getAttribute("data-folder"), "personal");
+      });
+      await check("navigation", "a capacity-rejected folder choice stops retrying and releases the update guard", async f => {
+        const p = await f.page(), normal = structuredClone(f.sync.data), old = makeArea();
+        assert.ok((await releasedService({ syncArea: old, localArea: makeArea(), logger: null }).save(largeLegacy())).ok);
+        f.sync.data = old.data;
+        await p.clock.install();
+        await p.locator('[data-folder="work"]').click();
+        await p.locator("#appStatus").waitFor({ state: "visible" });
+        assert.match(await p.locator("#appStatus").textContent(), /sync space/i);
+        await idle(p);
+        assert.equal(await p.locator('[data-folder="work"]').getAttribute("aria-pressed"), "true");
+        const reads = f.sync.calls.length;
+        await p.clock.fastForward(61_000);
+        assert.equal(f.sync.calls.length, reads);
+        f.sync.data = normal;
+        await p.locator('[data-folder="personal"]').click(); await idle(p);
+        assert.equal((await f.current()).selectedFolderId, "personal");
+      });
+      await check("navigation", "a transient failure still retries the same choice after sync recovers", async f => {
+        const p = await f.page();
+        await p.clock.install();
+        f.faults.write = true;
+        await p.locator('[data-folder="work"]').click();
+        await p.locator("#appStatus").waitFor({ state: "visible" });
+        assert.equal(await p.evaluate(async () => (await import("./newtab.js")).updateSafety.getBlockReason()), "selection");
+        f.faults.write = false;
+        await p.clock.fastForward(61_000); await idle(p);
+        assert.equal((await f.current()).selectedFolderId, "work");
       });
       await check("navigation", "an older deferred swipe cannot overwrite a newer selection", async f => {
         const first = await f.page(), second = await f.page();
