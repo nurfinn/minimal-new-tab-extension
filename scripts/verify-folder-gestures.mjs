@@ -386,15 +386,19 @@ async function run(browserName, build) {
       });
     }
     await check('a queued wheel burst records every intermediate folder in one task', async () => {
-      await page.locator('[data-folder="all"]').click();
-      await settleSelection();
-      const burst = [[0, 100, 0], [600, 100, 0], [1200, 100, 0]];
-      const replay = await replayRecordedSwipes(page, clock, burst, { paced: false });
-      clock = replay.lastTime;
-      assert.equal(await selected(), 'empty');
-      assert.deepEqual(replay.folders, ['work', 'personal', 'empty']);
-      await page.locator('[data-folder="all"]').click();
-      await settleSelection();
+      // Unpaced synthetic timestamps run ahead of the native wheel clock.
+      // Keep them out of the recognizer used by the following real-wheel test.
+      const queuedPage = await context.newPage();
+      try {
+        await queuedPage.goto(url);
+        await queuedPage.locator('[data-folder="all"][aria-pressed="true"]').waitFor();
+        const burst = [[0, 100, 0], [600, 100, 0], [1200, 100, 0]];
+        const replay = await replayRecordedSwipes(queuedPage, 0, burst, { paced: false });
+        assert.equal(await queuedPage.locator('[aria-pressed="true"][data-folder]').getAttribute('data-folder'), 'empty');
+        assert.deepEqual(replay.folders, ['work', 'personal', 'empty']);
+        await queuedPage.locator('[data-folder="all"]').click();
+        await queuedPage.waitForFunction(async () => (await import('./newtab.js')).updateSafety.getBlockReason() === null);
+      } finally { await queuedPage.close(); }
     });
     await check('consecutive gestures over cards work without a click or pointer movement', async () => {
       const card = await page.locator('.link-card').first().boundingBox();
