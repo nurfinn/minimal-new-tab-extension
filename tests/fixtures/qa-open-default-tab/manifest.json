@@ -1,0 +1,7 @@
+{
+  "manifest_version": 2,
+  "name": "Test fixture: open the default new tab",
+  "version": "1.0",
+  "browser_specific_settings": { "gecko": { "id": "qa-open-default-tab@example.invalid" } },
+  "background": { "scripts": ["open.js"] }
+}

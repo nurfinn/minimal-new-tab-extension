@@ -73,9 +73,11 @@ test("a confirmed backup reads a large local legacy collection without migrating
 test("an oversized local legacy collection can be reduced without replacing it on failure", async () => {
   const state = collection(500), sync = limitedArea(), local = makeArea({ [STORAGE_KEYS.legacyState]: state });
   const store = service(sync, local);
-  assert.equal((await store.update(collection(0), draft => { draft.selectedFolderId = "personal"; })).error, "capacity-exceeded");
+  assert.equal((await store.update(collection(0), draft => { draft.links[0].title = "Edited"; })).error, "capacity-exceeded");
   assert.deepEqual(local.data[STORAGE_KEYS.legacyState], state);
   assert.deepEqual(sync.data, {});
+  assert.equal((await store.update(collection(0), draft => { draft.selectedFolderId = "personal"; })).ok, true);
+  assert.deepEqual(local.data[STORAGE_KEYS.legacyState], state);
   assert.equal((await store.update(collection(0), draft => { draft.links = draft.links.slice(0, 25); })).ok, true);
   assert.equal(local.data[STORAGE_KEYS.legacyState], undefined);
   assert.deepEqual((await service(sync, local).load(collection(0))).state.links, state.links.slice(0, 25));

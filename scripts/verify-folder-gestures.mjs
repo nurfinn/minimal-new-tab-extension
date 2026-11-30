@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { buildChromeRelease } from './build-chrome.mjs';
 import { buildFirefoxRelease } from './build-firefox.mjs';
 import { createStorageService, STORAGE_KEYS } from '../storage-service.mjs';
+import { SYNC_RECORDS } from '../sync-records.mjs';
 import { recontactTrace } from '../tests/fixtures/trackpad-recontact.mjs';
 import { missedSwipeTraces } from '../tests/fixtures/trackpad-missed-swipes.mjs';
 import { strongSwipeTraces } from '../tests/fixtures/trackpad-strong-swipes.mjs';
@@ -64,15 +65,17 @@ function makeArea() {
       if (this.writeBudget !== null && this.writeAttempts > this.writeBudget) {
         throw new Error('MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded');
       }
-      if (this.failSet || (this.failManifest && Object.hasOwn(items, STORAGE_KEYS.manifest))) {
+      const publishes = Object.hasOwn(items, STORAGE_KEYS.manifest) || Object.hasOwn(items, SYNC_RECORDS.selection);
+      if (this.failSet || (this.failManifest && publishes)) {
         throw new Error('Test write failure');
       }
       Object.assign(this.data, structuredClone(items));
-      if (Object.hasOwn(items, STORAGE_KEYS.manifest)) {
+      if (publishes) {
         this.commits += 1;
-        const descriptor = items[STORAGE_KEYS.manifest].active;
-        const payload = JSON.parse(descriptor.chunkKeys.map(key => this.data[key]).join(''));
-        this.commitTimeline.push({ commit: this.commits, selectedFolderId: payload.layout.selectedFolderId });
+        const descriptor = items[STORAGE_KEYS.manifest]?.active;
+        const selectedFolderId = items[SYNC_RECORDS.selection] ??
+          JSON.parse(descriptor.chunkKeys.map(key => this.data[key]).join('')).layout.selectedFolderId;
+        this.commitTimeline.push({ commit: this.commits, selectedFolderId });
       }
     },
     async remove(keys) {

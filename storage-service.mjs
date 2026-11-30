@@ -1,4 +1,5 @@
 import { getExtensionApi } from "./extension-api.mjs";
+import { SYNC_RECORDS, readSiteRecords, applySiteRecords, applyFolderChoice, planSiteRecords } from "./sync-records.mjs";
 import { normalizeSiteEmoji } from "./site-icon.mjs";
 import { buildFeaturePayload, canonicalFeatureJson } from "./feature-state.mjs";
 import {
@@ -26,6 +27,24 @@ export const STORAGE_KEYS = Object.freeze({
   pendingSyncWrites: "minimalNewTabPendingSyncWrites",
   legacyState: "minimalNewTabState"
 });
+
+// Chrome may reorder object properties when persisting storage values. Key
+// order is neither a change notification nor evidence that a write failed.
+export function sameStorageValue(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== "object" || typeof b !== "object" || Array.isArray(a) !== Array.isArray(b)) return false;
+  return Object.keys(a).length === Object.keys(b).length &&
+    Object.keys(a).every(key => Object.hasOwn(b, key) && sameStorageValue(a[key], b[key]));
+}
+
+export function onCollectionChanged(listener, api = getExtensionApi()) {
+  api?.storage?.onChanged?.addListener((changes, area) => {
+    if (area === "sync" && Object.entries(changes).some(([key, change]) =>
+      (key === SYNC_RECORDS.selection || key.startsWith(SYNC_RECORDS.site) || key.startsWith(SYNC_RECORDS.removed) ||
+        SYNC_HEAD_KEYS.includes(key) || key.startsWith(STORAGE_KEYS.chunkPrefix) || key.startsWith(FEATURE_KEYS.chunkPrefix)) &&
+      !sameStorageValue(change.oldValue, change.newValue))) listener();
+  });
+}
 
 export function normalizeWebUrl(value) {
   const trimmed = typeof value === "string" ? value.trim() : "";
@@ -108,6 +127,7 @@ export function createStorageService({
   let lastFeatureDescriptor = null;
   let needsFeatureRepair = false;
   let lastStored = {};
+  let siteRecords = new Map(), legacyDeletes = new Set(), legacyInline = null;
   let pendingBootstrap = false;
   let retryInitialFeatures = false;
   const ownedFeatureChunks = new Set();
@@ -147,14 +167,14 @@ export function createStorageService({
       return enqueueSave(() => withMutationLock(async () => {
         const loaded = await loadSnapshot(snapshot, { migrateLegacy: false });
         if (!loaded.ok || !loaded.writable) return { ok: false, changed: false, error: "storage-unavailable" };
-        return saveLoadedSnapshot(snapshot, loaded.source);
+        return saveLoadedSnapshot(snapshot, loaded);
       }));
     },
 
-    update(defaultState, transform) {
+    update(defaultState, transform, options = {}) {
       return enqueueSave(() =>
         withMutationLock(async () => {
-          const loaded = await loadSnapshot(defaultState, { migrateLegacy: false });
+          const loaded = await loadSnapshot(defaultState, { migrateLegacy: false, allowWrites: false });
           if (!loaded.ok || !loaded.writable) {
             return {
               ok: false,
@@ -178,7 +198,10 @@ export function createStorageService({
             };
           }
 
-          const result = await saveLoadedSnapshot(candidate, loaded.source);
+          const selectionChanged = candidate?.selectedFolderId !== loaded.state.selectedFolderId;
+          const selectionOnly = (options.navigationOnly || selectionChanged) && sameExceptSelection(candidate, loaded.state);
+          const result = selectionOnly ? await saveSelection(candidate, loaded.state) :
+            await saveLoadedSnapshot(candidate, loaded, options);
           return {
             ...result,
             state: structuredClone(result.ok ? candidate : loaded.state)
@@ -205,6 +228,10 @@ export function createStorageService({
       }
 
       lastStored = stored;
+      const records = readSiteRecords(stored, isValidId, isValidSiteRecord);
+      siteRecords = records ?? new Map();
+      legacyDeletes = new Set();
+      legacyInline = null;
       await restorePendingChunks();
       writable = true;
       pendingBootstrap = false;
@@ -253,6 +280,21 @@ export function createStorageService({
           logger
         );
         localBackground = materialized.localBackground;
+        const version = candidate.descriptor.siteRecordsVersion;
+        if (!records || (version !== undefined && version !== 1)) {
+          writable = false;
+          return { ok: false, writable: false, source: "record-error", error: "invalid-data", state: materialized.state };
+        }
+        if (version === undefined && siteRecords.size) {
+          legacyInline = resolved.payload.sites;
+          const previous = candidate.source === "sync" ? readGeneration(stored, primaryManifest?.previous) : null;
+          for (const id of Object.keys(previous?.payload.sites ?? {})) {
+            if (siteRecords.has(id) && !Object.hasOwn(legacyInline, id)) legacyDeletes.add(id);
+          }
+        }
+        materialized.state = applyFolderChoice(
+          applySiteRecords(materialized.state, loaded.payload.sites, siteRecords, version === 1, legacyDeletes, candidate.source === "recovered"),
+          stored[SYNC_RECORDS.selection]);
         writable = resolved.writable;
         lastFeaturePayload = resolved.featurePayload;
         lastFeatureDescriptor = resolved.featureDescriptor;
@@ -292,7 +334,11 @@ export function createStorageService({
       lastFeaturePayload = null;
       lastFeatureDescriptor = null;
       needsFeatureRepair = false;
-      if (layer.status !== "absent") {
+      if (!records) {
+        writable = false;
+        return { ok: false, writable: false, source: "record-error", error: "invalid-data", state: safeDefaults };
+      }
+      if (layer.status !== "absent" || siteRecords.size) {
         writable = false;
         return { ok: true, writable: false, source: "defaults", state: safeDefaults };
       }
@@ -304,7 +350,7 @@ export function createStorageService({
       }
       const migration = await migrateLegacyState(safeDefaults, migrateLegacy);
       if (migration) return migration;
-      return { ok: true, writable: true, source: "defaults", state: safeDefaults };
+      return { ok: true, writable: true, source: "defaults", state: applyFolderChoice(safeDefaults, stored[SYNC_RECORDS.selection]) };
   }
 
   function enqueueSave(callback) {
@@ -327,7 +373,24 @@ export function createStorageService({
     }
   }
 
-  async function saveSnapshot(state) {
+  async function saveSelection(state, previous) {
+    const id = state.selectedFolderId;
+    if (id === previous.selectedFolderId) return { ok: true, changed: false };
+    if (!isValidId(id) || applyFolderChoice(previous, id).selectedFolderId !== id) {
+      return { ok: false, changed: false, error: "mutation-failed" };
+    }
+    try {
+      const write = { [SYNC_RECORDS.selection]: id };
+      checkWriteBudget([write]);
+      await syncArea.set(write);
+      return { ok: true, changed: true };
+    } catch (error) {
+      warn(logger, "Не удалось сохранить выбранную папку.", error);
+      return { ok: false, changed: false, error: error instanceof StorageCapacityError ? "capacity-exceeded" : "write-failed" };
+    }
+  }
+
+  async function saveSnapshot(state, loaded, options) {
     if (!writable || !syncArea) {
       return { ok: false, changed: false, error: "storage-unavailable" };
     }
@@ -352,10 +415,14 @@ export function createStorageService({
         generationId: createGenerationId(), createdAt: Date.now(), previousDescriptor: lastFeatureDescriptor
       }) : null;
       const featureDescriptor = feature?.descriptor ?? lastFeatureDescriptor;
+      const generationId = createGenerationId();
+      const { writes, retire } = planSiteRecords(payload, loaded.state, siteRecords, {
+        replace: options.replaceCollection === true, persisted: Boolean(lastValidManifest), legacyDeletes, legacyInline, generationId
+      });
+      if (state.selectedFolderId !== loaded.state.selectedFolderId) writes[SYNC_RECORDS.selection] = payload.layout.selectedFolderId;
       payload.featureState = { version: 1, generationId: featureDescriptor.generationId };
       const json = JSON.stringify(payload);
 
-      const generationId = createGenerationId();
       const chunks = splitUtf8(json, CHUNK_MAX_BYTES);
       const chunkKeys = chunks.map(
         (_, index) => `${STORAGE_KEYS.chunkPrefix}${generationId}:${index}`
@@ -363,6 +430,7 @@ export function createStorageService({
 
       const descriptor = {
         storageVersion: STORAGE_VERSION,
+        siteRecordsVersion: 1,
         generationId,
         chunkKeys,
         chunkCount: chunkKeys.length,
@@ -382,9 +450,9 @@ export function createStorageService({
         ...(feature?.backupManifest ? { [FEATURE_KEYS.backupManifest]: feature.backupManifest } : {})
       };
       if (Object.keys(backups).length) stages.push(backups);
-      const heads = { [STORAGE_KEYS.manifest]: manifest, ...(feature ? { [FEATURE_KEYS.manifest]: feature.manifest } : {}) };
+      const heads = { ...writes, [STORAGE_KEYS.manifest]: manifest, ...(feature ? { [FEATURE_KEYS.manifest]: feature.manifest } : {}) };
       stages.push(heads);
-      checkEditCapacity(descriptor, Object.assign({}, ...stages.slice(0, chunks.length)), featurePayload, featureDescriptor, feature);
+      checkEditCapacity(descriptor, Object.assign({}, ...stages.slice(0, chunks.length)), featurePayload, featureDescriptor, feature, writes);
       await cleanupOwnedChunks();
       try { checkWriteBudget(stages); }
       catch (error) {
@@ -400,6 +468,7 @@ export function createStorageService({
       const readCore = readGeneration(verified, verified[STORAGE_KEYS.manifest]?.active);
       const readFeatures = readFeatureLayer(verified, { generationId: featureDescriptor.generationId });
       if (verified[STORAGE_KEYS.manifest]?.active?.generationId !== generationId ||
+        Object.keys(writes).some(key => !sameStorageValue(verified[key], writes[key])) ||
         readCore?.json !== json || !readFeatures.payload || canonicalFeatureJson(readFeatures.payload) !== featureJson) {
         throw new Error("Protected settings readback failed");
       }
@@ -414,6 +483,13 @@ export function createStorageService({
       await finalizeBackground(preparedBackground);
       try { await cleanupOwnedChunks(); }
       catch (error) { warn(logger, "Не удалось очистить прежние поколения настроек.", error); }
+      if (retire.length) {
+        try {
+          const fresh = await syncArea.get(retire);
+          const removed = retire.filter(key => fresh[key] === null);
+          if (removed.length) await syncArea.remove(removed);
+        } catch (error) { warn(logger, "Не удалось очистить записи удалённых сайтов.", error); }
+      }
       return { ok: true, changed: true };
     } catch (error) {
       // Rejection can follow partial application. Do not roll back or remove prepared generations.
@@ -515,10 +591,10 @@ export function createStorageService({
     }
   }
 
-  function checkEditCapacity(descriptor, coreChunks, featurePayload, featureDescriptor, feature) {
+  function checkEditCapacity(descriptor, coreChunks, featurePayload, featureDescriptor, feature, writes) {
     // Admission reserves two complete snapshots plus small-edit headroom. A
     // collection that merely fits once must not strand its owner afterwards.
-    const simulated = { ...lastStored };
+    const simulated = { ...lastStored, ...writes };
     for (const key of [...ownedCoreChunks, ...ownedFeatureChunks, ...SYNC_HEAD_KEYS]) delete simulated[key];
     const reserveId = `${descriptor.generationId}-reserve`;
     const reserveKeys = descriptor.chunkKeys.map((_, index) => `${STORAGE_KEYS.chunkPrefix}${reserveId}:${index}`);
@@ -564,7 +640,7 @@ export function createStorageService({
     await syncArea.set(heads);
     const verified = await syncArea.get(null);
     for (const [key, value] of Object.entries({ ...backups, ...heads })) {
-      if (JSON.stringify(verified[key]) !== JSON.stringify(value)) throw new Error("Recovery compaction readback failed");
+      if (!sameStorageValue(verified[key], value)) throw new Error("Recovery compaction readback failed");
     }
     if (readGeneration(verified, current)?.json !== read.json ||
       (features ? readFeatureGeneration(verified, lastFeatureDescriptor)?.json !== features.json
@@ -736,7 +812,7 @@ export function createStorageService({
 
     let migratedState;
     try {
-      migratedState = normalizeLegacyState(legacy, defaultState);
+      migratedState = applyFolderChoice(normalizeLegacyState(legacy, defaultState), lastStored[SYNC_RECORDS.selection]);
     } catch (error) {
       warn(logger, "Данные предыдущей версии повреждены.", error);
       writable = false;
@@ -746,7 +822,7 @@ export function createStorageService({
     // A mutation can shrink a collection that would not fit before applying its edit.
     if (!publish) return { ok: true, writable: true, source: "legacy", state: migratedState };
 
-    const result = await saveLoadedSnapshot(migratedState, "legacy");
+    const result = await saveLoadedSnapshot(migratedState, { state: migratedState, source: "legacy" });
     if (!result.ok) {
       return {
         ok: false,
@@ -760,14 +836,28 @@ export function createStorageService({
     return { ok: true, writable: true, source: "migrated", state: migratedState };
   }
 
-  async function saveLoadedSnapshot(candidate, source) {
-    const result = await saveSnapshot(candidate);
-    if (result.ok && source === "legacy") {
+  async function saveLoadedSnapshot(candidate, loaded, options = {}) {
+    const result = await saveSnapshot(candidate, loaded, options);
+    if (result.ok && loaded.source === "legacy") {
       try { await localArea.remove(STORAGE_KEYS.legacyState); }
       catch (error) { warn(logger, "Не удалось удалить данные предыдущей версии.", error); }
     }
     return result;
   }
+}
+
+function isValidSiteRecord(site) {
+  return isRecord(site) && Object.keys(site).every(key => ["title","url","folderId","emoji"].includes(key)) &&
+    isNonEmptyString(site.title, 500) && Boolean(site.url) && normalizeWebUrl(site.url) === site.url &&
+    isValidId(site.folderId) && (site.emoji === undefined || (Boolean(site.emoji) && normalizeSiteEmoji(site.emoji) === site.emoji));
+}
+
+function sameExceptSelection(a, b) {
+  if (!a || !b || !a.background || !b.background) return false;
+  // Compare the potentially multi-megabyte local wallpaper by value without serializing it.
+  return sameStorageValue(a.background, b.background) &&
+    sameStorageValue(a.links, b.links) && sameStorageValue(a.folders, b.folders) &&
+    (a.shortcutsEnabled !== false) === (b.shortcutsEnabled !== false) && (a.showAllFolder !== false) === (b.showAllFolder !== false);
 }
 
 function effectivePayloadJson(payload) {
@@ -1088,7 +1178,7 @@ function splitUtf8(value, maxBytes) {
 const SYNC_HEAD_KEYS = [STORAGE_KEYS.manifest, STORAGE_KEYS.backupManifest, FEATURE_KEYS.manifest, FEATURE_KEYS.backupManifest];
 
 function assertSameHeads(before, after) {
-  if (SYNC_HEAD_KEYS.some(key => JSON.stringify(before[key]) !== JSON.stringify(after[key]))) {
+  if (SYNC_HEAD_KEYS.some(key => !sameStorageValue(before[key], after[key]))) {
     throw new Error("Stored generations changed while preparing a write");
   }
 }

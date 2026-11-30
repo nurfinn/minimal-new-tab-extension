@@ -2,6 +2,16 @@
 
 The core format stays at storage version 1. The protected emoji/visibility layer and published 1.6 reader remain compatible.
 
+## Independent devices (1.7.1)
+
+A folder click or swipe updates only `minimalNewTabSelectedFolderV1`. It does not stage, bootstrap, or publish a collection. A missing, hidden or unrecognized folder choice falls back to the collection's navigation; it cannot invalidate the sites.
+
+An ordinary addition publishes a separate `minimalNewTabSiteV1:<id>` item in the same final write as the compatibility snapshot. Distinct IDs have distinct keys. On read (including JSON export), the app includes live records missing from the winning snapshot and deduplicates by ID. A site whose folder has not arrived stays accessible as unfiled. Ready open tabs also reread changed sync data; a dialog, drag or pending save finishes first.
+
+There is no wholesale migration: inherited sites stay inline until individually edited. Modern mirrors mark independently born sites so older snapshots cannot resurrect them after their keys are retired. Removing inherited sites leaves compact deletion markers; bulk reductions use immutable batches of at most 32 IDs to avoid one quota item per removal. Site records count toward the same storage limits as everything else. A replacement import is still a replacement, not a merge.
+
+The separate-add guarantee applies to updated clients **within the same browser's sync system**, after changes are delivered. Simultaneous edits to the same site or folder choice still compete for the same key. Old versions can read the compatibility snapshot but do not write independent additions or read the new navigation preference. This is not Chrome-to-Firefox sync, and it does not recover items already missing from every copy.
+
 ## Failed writes
 
 Before staging, the writer records both new chunk keys and the known chunks whose references may be retired by publication in a local recovery journal (`minimalNewTabPendingSyncWrites`). This applies to normal saves as well as compaction. On the next mutation, including after a restart, it reads fresh sync heads under the mutation lock. Only known chunks that are not referenced by valid heads or retained core feature markers can be removed. Unknown, incomplete or future metadata prevents cleanup; foreign staging is retained.
@@ -31,3 +41,5 @@ Limits match the [Chrome storage API](https://developer.chrome.com/docs/extensio
 ## Evidence
 
 `tests/storage-recovery-capacity.test.mjs` covers repeated failures/restarts, foreign staging, large collections, rejection before publication, compaction interruption at each boundary, old-writer reduction, protected emoji, and unread/future local recovery metadata. Existing storage, mixed-version and background transaction tests remain required.
+
+`tests/device-sync.test.mjs` exercises separate offline replicas, both delivery orders and two per-key conflict policies. `node scripts/verify-device-sync.mjs` exercises actual browser storage and the new-tab UI in two clean profiles per engine. Set `PLAYWRIGHT_MODULE`, `GECKODRIVER` and optionally `FIREFOX_BINARY` for local binaries; `SYNC_QA_RELEASE_DIR` selects the exact store ZIPs. Firefox uses a test-only page script, excluded from both ZIPs. Transport is replayed locally, not through signed-in accounts.

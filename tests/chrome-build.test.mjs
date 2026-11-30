@@ -91,6 +91,7 @@ test('builds a complete root-level Chrome archive from an allowlist', async (t) 
     'site-icon.mjs',
     'storage-service.mjs',
     'styles.css',
+    'sync-records.mjs',
   ]);
 
   for (const relativePath of [

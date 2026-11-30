@@ -23,7 +23,7 @@ import {
   parseBackupText,
   serializeBackup
 } from "./backup-service.mjs";
-import { createStorageService, normalizeWebUrl } from "./storage-service.mjs";
+import { createStorageService, normalizeWebUrl, onCollectionChanged, sameStorageValue } from "./storage-service.mjs";
 import { createTranslator, getUiLocale, localizeDocument } from "./i18n-service.mjs";
 import { createFolderGestureRecognizer, getAdjacentFolderId } from "./folder-gestures.mjs";
 import { normalizeSiteEmoji } from "./site-icon.mjs";
@@ -151,7 +151,7 @@ async function trackUpdateOperation(action) {
   if (updateInputLocked) return false;
   activeUpdateOperations += 1;
   try { return await action(); }
-  finally { activeUpdateOperations -= 1; }
+  finally { activeUpdateOperations -= 1; scheduleSyncRefresh(); }
 }
 
 const elements = {
@@ -236,7 +236,36 @@ const storageService = createStorageService({ logger: null });
 const emojiPicker = createEmojiPicker({ root: elements.linkIconPicker, t, locale: uiLocale,
   onSelect: selectSiteIconEmoji });
 
+let syncDirty = false, syncEpoch = 0, syncTimer = null;
+onCollectionChanged(() => {
+  syncDirty = true;
+  syncEpoch++;
+  scheduleSyncRefresh();
+});
+// An open dialog owns its draft, and a deferred swipe owns the local selection.
+// Resume event-driven refresh when the operation ends, not by polling storage.
+document.addEventListener("close", scheduleSyncRefresh, true);
+document.addEventListener("dragend", () => queueMicrotask(scheduleSyncRefresh));
+window.addEventListener("focus", scheduleSyncRefresh);
 init();
+
+function scheduleSyncRefresh() {
+  if (!syncDirty || syncTimer !== null || updateSafety.getBlockReason()) return;
+  syncTimer = window.setTimeout(async () => {
+    syncTimer = null;
+    if (updateSafety.getBlockReason()) return;
+    const epoch = syncEpoch, before = state;
+    const confirmed = await storageService.readForExport(defaultState);
+    if (epoch !== syncEpoch || state !== before || updateSafety.getBlockReason()) { scheduleSyncRefresh(); return; }
+    syncDirty = false;
+    if (!confirmed.ok) return; // A later delivery will signal another read.
+    const next = normalizeState(confirmed.state);
+    // The local background can be a multi-megabyte data URL; don't stringify it.
+    if (sameStorageValue(before, next)) return;
+    state = next;
+    render();
+  }, 100);
+}
 
 async function init() {
   const result = await storageService.load(defaultState);
@@ -250,6 +279,7 @@ async function init() {
   bindEvents();
   render();
   updateAppReady = true;
+  scheduleSyncRefresh();
 }
 
 function bindEvents() {
@@ -906,6 +936,7 @@ async function persistFolderSelection() {
   const operation = persistFolderSelectionSnapshot(pending);
   const tracked = operation.finally(() => {
     if (folderSelectionSaveInFlight === tracked) folderSelectionSaveInFlight = null;
+    scheduleSyncRefresh();
   });
   folderSelectionSaveInFlight = tracked;
   return tracked;
@@ -918,7 +949,7 @@ async function persistFolderSelectionSnapshot(pending) {
     const folderExists = getVisibleFolderIds(latestState).includes(pending.folderId);
     if (folderExists) latestState.selectedFolderId = pending.folderId;
     return latestState;
-  });
+  }, { navigationOnly: true });
 
   if (!result.ok) {
     if (pendingFolderSelection?.revision === pending.revision) {
@@ -2157,7 +2188,7 @@ async function confirmImport() {
         shortcutsEnabled: latestState.shortcutsEnabled,
         showAllFolder: latestState.showAllFolder
       }),
-    { selectsFolder: true, onError: result => showImportError(getStorageSaveWarning(result, "importSaveError")) }
+    { selectsFolder: true, replaceCollection: true, onError: result => showImportError(getStorageSaveWarning(result, "importSaveError")) }
   );
   elements.confirmImportButton.disabled = false;
 
@@ -2346,7 +2377,7 @@ async function commitStateChange(transform, options = {}) {
         candidate.selectedFolderId = previousFolderId;
       }
       return normalizeFolderNavigation(candidate);
-    });
+    }, { replaceCollection: options.replaceCollection === true });
     if (!result.ok) {
       if (typeof options.onError === "function") {
         options.onError(result);

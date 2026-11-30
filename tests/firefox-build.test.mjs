@@ -90,6 +90,7 @@ test('builds a clean Firefox directory and root-level ZIP from an allowlist', as
     'site-icons',
     'storage-service.mjs',
     'styles.css',
+    'sync-records.mjs',
   ]);
 
   assert.deepEqual(

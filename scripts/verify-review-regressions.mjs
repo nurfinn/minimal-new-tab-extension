@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { buildChromeRelease } from "./build-chrome.mjs";
 import { buildFirefoxRelease } from "./build-firefox.mjs";
 import { createStorageService, STORAGE_KEYS } from "../storage-service.mjs";
+import { estimateSyncUsage } from "../feature-generation.mjs";
 import { serializeBackup } from "../backup-service.mjs";
 import { makeArea } from "../tests/helpers/feature-storage-fixtures.mjs";
 import { createStorageService as releasedService } from "../tests/fixtures/published-v1.6/storage-service.mjs";
@@ -291,6 +292,14 @@ try {
         const p = await f.page(), normal = structuredClone(f.sync.data), old = makeArea();
         assert.ok((await releasedService({ syncArea: old, localArea: makeArea(), logger: null }).save(largeLegacy())).ok);
         f.sync.data = old.data;
+        // A large collection alone no longer blocks navigation. Fill available
+        // sync quota with legitimate, unrelated items to reject the small key.
+        let remaining = 102400 - estimateSyncUsage(f.sync.data, {}).totalBytes;
+        for (let n = 0; remaining > 24; n++) {
+          const key = "other-" + n, size = Math.min(8000, remaining - key.length - 2);
+          f.sync.data[key] = "x".repeat(size);
+          remaining -= key.length + 2 + size;
+        }
         await p.clock.install();
         await p.locator('[data-folder="work"]').click();
         await p.locator("#appStatus").waitFor({ state: "visible" });

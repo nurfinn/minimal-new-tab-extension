@@ -49,6 +49,7 @@ export const CHROME_RELEASE_FILES = Object.freeze([
   'settings-draft.mjs',
   'site-icon.mjs',
   'storage-service.mjs',
+  'sync-records.mjs',
   'styles.css',
 ]);
 

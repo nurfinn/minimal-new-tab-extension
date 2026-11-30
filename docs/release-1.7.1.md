@@ -16,6 +16,7 @@ add new product features or change the approved design, icon, wallpaper or media
 - Recover safely from owned interrupted writes and reserve room for later edits.
   Explain storage-capacity errors before replacing a valid collection.
 - Respect newer folder choices across tabs, including deferred swipe saves.
+- Keep a folder switch from rewriting the sites; merge independent site additions from two updated devices.
 - Handle core-only 1.6 collections and incomplete legacy storage safely.
 - Reclaim sync space after a normal save is interrupted just after publication.
 - Export large legacy collections without migrating them; keep the original until a reduced replacement is saved.
@@ -69,9 +70,9 @@ Superseded 22 October candidate ZIP SHA-256 (do not submit):
 | Chrome 1.7.1 | `8cbe4d76f418fb7b5b60d4c2bd7dab0f3cdfad4b3a3ddf2ad9474a103d60224b` |
 | Firefox 1.7.1 | `4f1a61475cf7c38678d0c6646da1432bafaca888e0fb81560f537edfffe775be` |
 
-### Current candidate — 30 November 2026
+### Superseded pre-sync candidate — 30 November 2026 (do not submit)
 
-This candidate supersedes the October packages. Use the ZIPs whose SHA-256 values are:
+These were the packages before the independent-device fix:
 
 | Package | SHA-256 |
 | --- | --- |
@@ -87,17 +88,30 @@ The four review findings were reproduced on the previous candidate. Verification
 
 The package checks use isolated profiles and storage fixtures, not live cross-device sync or store delivery.
 
+### Current store ZIPs — independent-device fix (30 November 2026)
+
+| Package | SHA-256 |
+| --- | --- |
+| Chrome 1.7.1 | `bb69925a1c4dddeb7339d8685df846e889bd1b659e4f2e5f12dfc6b570a4adc0` |
+| Firefox 1.7.1 | `6d17c80a17bd71a6702be1e88cef64a771a21dd643d81b57bafb148bd9e6e25c` |
+
+Two initially identical 42-site profiles made changes before seeing each other's writes. In Chrome and Firefox, in both delivery orders, adding a site on A and selecting another folder on B produced **43** sites on both profiles; adding a site on each produced **44**. Checked the open tab, reloaded tab and exported JSON. Browser storage and UI were real; the transport replay was local. No Google or Mozilla account or store rollout was involved.
+
+456 unit and contract tests passed. Data from the published 1.7 ZIPs loaded without a sync rewrite. The 46 Chrome and 115 Firefox files match their ZIP entries byte-for-byte; manifests differ from 1.7 only by version. See [sync behavior and mixed-version limits](storage-recovery-capacity.md#independent-devices-171).
+
 ## What's new — English
 
 This update improves saving and backup reliability. Site and folder drafts stay
 intact during background saves, exports include the latest changes from other
-tabs, and folder switching is more consistent across open tabs. We also improved
+tabs, and switching folders no longer overwrites sites added on another device.
+Add sites on two updated devices and both are kept when they sync. We also improved
 recovery after interrupted saves and handling of larger collections.
 
 ## Что нового — Русский
 
 Повысили надёжность сохранения и резервного копирования. Черновики сайтов и папок
 больше не сбрасываются при фоновом сохранении, экспорт учитывает последние
-изменения из других вкладок, а переключение папок согласованно работает между
-открытыми вкладками. Также улучшили восстановление после прерванного сохранения
+изменения из других вкладок, а переключение папки больше не затирает сайт,
+добавленный на другом устройстве. Если добавить по сайту на двух устройствах
+с новой версией, после синхронизации сохранятся оба. Также улучшили восстановление после прерванного сохранения
 и работу с большими коллекциями.
