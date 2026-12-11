@@ -132,7 +132,7 @@ test("an unreadable or obsolete folder choice cannot hide otherwise healthy site
   }
 });
 
-test("add/delete churn retires independent records even after an interrupted cleanup", async () => {
+test("add/delete churn retires site bodies and batches deletion evidence even after an interrupted cleanup", async () => {
   const initial = await seed(), key = SYNC_RECORDS.site + "on-a";
   let fail = true;
   const area = makeArea(initial, { beforeRemove: keys => {
@@ -148,7 +148,11 @@ test("add/delete churn retires independent records even after an interrupted cle
     await edit(area, add("short-" + n));
     await edit(area, s => { s.links.shift(); });
   }
-  assert.equal(Object.keys(area.data).filter(k => k.startsWith(SYNC_RECORDS.site) || k.startsWith(SYNC_RECORDS.removed)).length, 0);
+  assert.equal(Object.keys(area.data).filter(k => k.startsWith(SYNC_RECORDS.site)).length, 0);
+  const batches = Object.entries(area.data).filter(([k]) => k.startsWith(SYNC_RECORDS.removed));
+  assert.equal(batches.length, 1);
+  assert.deepEqual(new Set(batches[0][1]), new Set(["on-a", ...Array.from({ length: 12 }, (_, i) => "short-" + i)]));
+  assert.deepEqual((await confirmed(area)).links, base().links);
 });
 
 test("upgrading is lazy; an older writer can still read the full mirror, edit and remove a known site", async () => {

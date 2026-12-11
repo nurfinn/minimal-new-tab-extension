@@ -9,9 +9,11 @@ import { buildChromeRelease } from "./build-chrome.mjs";
 import { buildFirefoxRelease } from "./build-firefox.mjs";
 import { firefoxReplica } from "./qa/firefox-replica.mjs";
 import { actions } from "./qa/device-actions.mjs";
+import { verifyRecovery } from "./qa/verify-recovery.mjs";
 
 const output = await mkdtemp(join(tmpdir(), "minimal-tab-device-sync-"));
 const reports = [];
+const recovery = [];
 const seed = { selectedFolderId: "work", showAllFolder: true, shortcutsEnabled: true,
   folders: [{ id: "root", name: "Favorites" }, { id: "work", name: "Work" }, { id: "personal", name: "Personal" }],
   links: Array.from({ length: 42 }, (_, n) => ({ id: "base-" + n, title: "Seed " + n, url: "https://fixture.invalid/" + n,
@@ -76,6 +78,11 @@ for (const platform of platforms) {
     }
     const [a, b] = replicas;
     console.log(platform, a.version, "two native extension profiles ready");
+    const checks = await verifyRecovery(a, b, { ready, reload, restore, raw, backup, count, platform });
+    recovery.push(...checks.map(scenario => ({ platform, version: a.version, sha256, scenario })));
+    // These are separate fixtures, not a sync delivery. Discard both before
+    // seeding: the 417-site profile intentionally leaves no room for a third head.
+    for (const p of replicas) { await restore(p, {}); await reload(p); }
     assert.equal(await a.run("seed", seed), true);
     const base = await raw(a);
     for (const scenario of ["add+folder", "add+add"]) for (const order of ["AB", "BA"]) {
@@ -107,5 +114,5 @@ for (const platform of platforms) {
     }
   } finally { await Promise.allSettled(replicas.map(p => p.close())); }
 }
-await writeFile(join(output, "report.json"), JSON.stringify({ transport: "local replay; native storage, two unsigned-in profiles per browser", reports }, null, 2));
+await writeFile(join(output, "report.json"), JSON.stringify({ transport: "local replay; native storage, two unsigned-in profiles per browser", reports, recovery }, null, 2));
 console.log("Report:", join(output, "report.json"));

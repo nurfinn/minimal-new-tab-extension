@@ -135,6 +135,7 @@ export function createStorageService({
   const ownedCoreChunks = new Set();
   const pendingSyncChunks = new Set();
   let pendingJournalReadable = !localArea;
+  let initialCore = null, interruptedKeys = [];
   let localBackground = null;
   let saveQueue = Promise.resolve();
 
@@ -233,6 +234,7 @@ export function createStorageService({
       siteRecords = records ?? new Map();
       legacyDeletes = new Set();
       legacyInline = null;
+      interruptedKeys = [];
       await restorePendingChunks();
       writable = true;
       pendingBootstrap = false;
@@ -288,13 +290,24 @@ export function createStorageService({
         }
         if (version === undefined && siteRecords.size) {
           legacyInline = resolved.payload.sites;
-          const previous = candidate.source === "sync" ? readGeneration(stored, primaryManifest?.previous) : null;
-          for (const id of Object.keys(previous?.payload.sites ?? {})) {
-            if (siteRecords.has(id) && !Object.hasOwn(legacyInline, id)) legacyDeletes.add(id);
+          const parent = candidate.source === "sync" ? primaryManifest?.previous : null;
+          const previous = readGeneration(stored, parent);
+          if (previous) {
+            for (const [id, record] of siteRecords) {
+              if (!record?.site || Object.hasOwn(legacyInline, id)) continue;
+              // 1.6 replaces the complete list and prunes displaced core chunks.
+              // After two such saves, the first deletion has rotated out of
+              // previous. A parallel modern publication still has its own
+              // immutable generation, so it is not evidence of a 1.6 deletion.
+              const parallel = record.generationId && Object.hasOwn(stored, STORAGE_KEYS.chunkPrefix + record.generationId + ":0");
+              if (Object.hasOwn(previous.payload.sites, id) || (parent.siteRecordsVersion === undefined && !parallel)) {
+                legacyDeletes.add(id);
+              }
+            }
           }
         }
         materialized.state = applyFolderChoice(
-          applySiteRecords(materialized.state, loaded.payload.sites, siteRecords, version === 1, legacyDeletes, candidate.source === "recovered"),
+          applySiteRecords(materialized.state, siteRecords, version === 1, legacyDeletes, candidate.source === "recovered"),
           stored[SYNC_RECORDS.selection]);
         writable = resolved.writable;
         lastFeaturePayload = resolved.featurePayload;
@@ -340,8 +353,14 @@ export function createStorageService({
         return { ok: false, writable: false, source: "record-error", error: "invalid-data", state: safeDefaults };
       }
       if (layer.status !== "absent" || siteRecords.size) {
-        writable = false;
-        return { ok: true, writable: false, source: "defaults", state: safeDefaults };
+        // A rejected first set can leave live records without *either* core
+        // head. Only our own fully staged attempt authorizes an explicit retry.
+        interruptedKeys = interruptedFirstWrite(stored, initialCore, siteRecords);
+        if (!interruptedKeys.length) {
+          writable = false;
+          return { ok: true, writable: false, source: "defaults", state: safeDefaults };
+        }
+        siteRecords = new Map();
       }
       if (Object.hasOwn(stored, STORAGE_KEYS.manifest) || Object.hasOwn(stored, STORAGE_KEYS.backupManifest)) {
         // Existing metadata without any readable generation is not a fresh
@@ -419,7 +438,8 @@ export function createStorageService({
       const featureDescriptor = feature?.descriptor ?? lastFeatureDescriptor;
       const generationId = createGenerationId();
       const { writes, retire } = planSiteRecords(payload, loaded.state, siteRecords, {
-        replace: options.replaceCollection === true, persisted: Boolean(lastValidManifest), legacyDeletes, legacyInline, generationId
+        replace: options.replaceCollection === true, persisted: Boolean(lastValidManifest), legacyDeletes, legacyInline,
+        generationId, stored: lastStored
       });
       if (state.selectedFolderId !== loaded.state.selectedFolderId) writes[SYNC_RECORDS.selection] = payload.layout.selectedFolderId;
       payload.featureState = { version: 1, generationId: featureDescriptor.generationId };
@@ -454,7 +474,26 @@ export function createStorageService({
       if (Object.keys(backups).length) stages.push(backups);
       const heads = { ...writes, [STORAGE_KEYS.manifest]: manifest, ...(feature ? { [FEATURE_KEYS.manifest]: feature.manifest } : {}) };
       stages.push(heads);
-      checkEditCapacity(descriptor, Object.assign({}, ...stages.slice(0, chunks.length)), featurePayload, featureDescriptor, feature, writes);
+      // New collections, replacements and additions must leave room to edit.
+      // A small change to existing data may use that room; it must still fit
+      // two complete generations and every intermediate browser write.
+      const existingEdit = lastValidManifest && !options.replaceCollection &&
+        descriptor.byteLength <= lastValidManifest.active.byteLength + EDIT_RESERVE_BYTES &&
+        containsOnlyExistingIds(state.links, loaded.state.links) &&
+        containsOnlyExistingIds(state.folders, loaded.state.folders);
+      checkEditCapacity(descriptor, Object.assign({}, ...stages.slice(0, chunks.length)), featurePayload,
+        featureDescriptor, feature, writes, existingEdit ? 0 : EDIT_RESERVE_BYTES);
+      if (interruptedKeys.length) {
+        // The user can retry the same form with a newly generated ID. Do not
+        // materialize the uncommitted ID as an extra site. Recheck ownership
+        // before removing anything, while the original chunks still exist.
+        const fresh = await syncArea.get(null);
+        assertSameHeads(lastStored, fresh);
+        if (!sameStorageValue(lastStored, fresh)) throw new Error("Initial publication changed during retry");
+        await syncArea.remove(interruptedKeys);
+        for (const key of interruptedKeys) delete lastStored[key];
+        interruptedKeys = [];
+      }
       await cleanupOwnedChunks();
       try { checkWriteBudget(stages); }
       catch (error) {
@@ -462,6 +501,7 @@ export function createStorageService({
         await compactRecoveryHeads();
       }
       checkWriteBudget(stages);
+      initialCore = lastValidManifest ? null : descriptor;
       await journalPublication([...chunkKeys, ...(feature?.descriptor.chunkKeys ?? [])]);
       await stageBackground(preparedBackground);
       if (feature) feature.descriptor.chunkKeys.forEach(key => ownedFeatureChunks.add(key));
@@ -486,10 +526,11 @@ export function createStorageService({
       await finalizeBackground(preparedBackground);
       try { await cleanupOwnedChunks(); }
       catch (error) { warn(logger, "Не удалось очистить прежние поколения настроек.", error); }
-      if (retire.length) {
+      const retiring = Object.keys(retire);
+      if (retiring.length) {
         try {
-          const fresh = await syncArea.get(retire);
-          const removed = retire.filter(key => fresh[key] === null);
+          const fresh = await syncArea.get(retiring);
+          const removed = retiring.filter(key => sameStorageValue(fresh[key], retire[key]));
           if (removed.length) await syncArea.remove(removed);
         } catch (error) { warn(logger, "Не удалось очистить записи удалённых сайтов.", error); }
       }
@@ -530,11 +571,13 @@ export function createStorageService({
 
   async function restorePendingChunks() {
     if (!localArea) return;
+    initialCore = null;
     pendingJournalReadable = false;
     try {
       const journal = (await localArea.get(STORAGE_KEYS.pendingSyncWrites))[STORAGE_KEYS.pendingSyncWrites];
       pendingJournalReadable = journal === undefined || validPendingJournal(journal);
       if (!validPendingJournal(journal)) return;
+      initialCore = journal.initialCore ?? null;
       for (const key of journal.chunkKeys) {
         pendingSyncChunks.add(key);
         (key.startsWith(STORAGE_KEYS.chunkPrefix) ? ownedCoreChunks : ownedFeatureChunks).add(key);
@@ -593,7 +636,9 @@ export function createStorageService({
     const existing = (await localArea.get(STORAGE_KEYS.pendingSyncWrites))[STORAGE_KEYS.pendingSyncWrites];
     if (existing !== undefined && !validPendingJournal(existing)) throw new Error("Unknown pending sync journal");
     if (pendingSyncChunks.size) {
-      await localArea.set({ [STORAGE_KEYS.pendingSyncWrites]: { version: 1, chunkKeys: [...pendingSyncChunks] } });
+      const journal = { version: 1, chunkKeys: [...pendingSyncChunks] };
+      if (initialCore?.chunkKeys.every(key => pendingSyncChunks.has(key))) journal.initialCore = initialCore;
+      await localArea.set({ [STORAGE_KEYS.pendingSyncWrites]: journal });
     } else {
       await localArea.remove(STORAGE_KEYS.pendingSyncWrites);
     }
@@ -624,7 +669,7 @@ export function createStorageService({
     }
   }
 
-  function checkEditCapacity(descriptor, coreChunks, featurePayload, featureDescriptor, feature, writes) {
+  function checkEditCapacity(descriptor, coreChunks, featurePayload, featureDescriptor, feature, writes, reserveBytes) {
     // Admission reserves two complete snapshots plus small-edit headroom. A
     // collection that merely fits once must not strand its owner afterwards.
     const simulated = { ...lastStored, ...writes };
@@ -644,7 +689,7 @@ export function createStorageService({
         [FEATURE_KEYS.backupManifest]: reserveFeatures.backupManifest
       });
     const usage = estimateSyncUsage(simulated, {});
-    if (usage.totalBytes + EDIT_RESERVE_BYTES > 102400 || usage.maxItemBytes > 8192 || usage.itemCount > 512) {
+    if (usage.totalBytes + reserveBytes > 102400 || usage.maxItemBytes > 8192 || usage.itemCount > 512) {
       throw new StorageCapacityError("Not enough sync space for subsequent edits");
     }
   }
@@ -877,6 +922,11 @@ export function createStorageService({
     }
     return result;
   }
+}
+
+function containsOnlyExistingIds(next, previous) {
+  const existing = new Set(previous.map(item => item.id));
+  return next.every(item => existing.has(item.id));
 }
 
 function isValidSiteRecord(site) {
@@ -1222,7 +1272,35 @@ function isOwnedChunkKey(key) {
 
 function validPendingJournal(value) {
   return isRecord(value) && value.version === 1 && Array.isArray(value.chunkKeys) &&
-    value.chunkKeys.length <= 1024 && value.chunkKeys.every(isOwnedChunkKey);
+    value.chunkKeys.length <= 1024 && value.chunkKeys.every(isOwnedChunkKey) &&
+    (value.initialCore === undefined || (isValidDescriptor(value.initialCore) &&
+      value.initialCore.chunkKeys.every(key => value.chunkKeys.includes(key))));
+}
+
+function interruptedFirstWrite(stored, descriptor, records) {
+  if (!descriptor || [STORAGE_KEYS.manifest, STORAGE_KEYS.backupManifest, FEATURE_KEYS.backupManifest]
+    .some(key => Object.hasOwn(stored, key))) return [];
+  const staged = readGeneration(stored, descriptor)?.payload;
+  if (!staged?.featureState?.generationId) return [];
+  const keys = [];
+  const feature = stored[FEATURE_KEYS.manifest];
+  if (Object.hasOwn(stored, FEATURE_KEYS.manifest)) {
+    if (feature?.featureVersion !== 1 || feature.previous !== null ||
+      feature.active?.generationId !== staged.featureState.generationId ||
+      !readFeatureGeneration(stored, feature.active)) return [];
+    keys.push(FEATURE_KEYS.manifest);
+  }
+  for (const key of Object.keys(stored)) {
+    if (key.startsWith(FEATURE_KEYS.chunkPrefix) && !key.startsWith(FEATURE_KEYS.chunkPrefix + staged.featureState.generationId + ":")) return [];
+  }
+  for (const [id, record] of records) {
+    if (!record?.added || record.generationId !== descriptor.generationId ||
+      !Object.hasOwn(staged.sites, id) || staged.sites[id].siteRecord !== 1) return [];
+    const { siteRecord, ...site } = staged.sites[id];
+    if (!sameStorageValue(site, record.site)) return [];
+    keys.push(SYNC_RECORDS.site + id);
+  }
+  return keys;
 }
 
 function chunkReferences(stored) {

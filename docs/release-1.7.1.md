@@ -15,6 +15,9 @@ add new product features or change the approved design, icon, wallpaper or media
 - Align backup limits with the file-size bound instead of conflicting item caps.
 - Recover safely from owned interrupted writes and reserve room for later edits.
   Explain storage-capacity errors before replacing a valid collection.
+- Let the original profile retry a partially published first save. Preserve a site
+  in exports while its key is in transit, respect 1.6 deletions across later saves,
+  and restore the values in a replacement backup when it reuses a deleted ID.
 - Respect newer folder choices across tabs, including deferred swipe saves.
 - Keep a folder switch from rewriting the sites; merge independent site additions from two updated devices.
 - Navigate to a site without waiting for folder sync. Only an unconfirmed folder ID and its input token are kept in a device-local journal; the next tab retries just that choice.
@@ -102,7 +105,7 @@ Two initially identical 42-site profiles made changes before seeing each other's
 
 459 unit and contract tests passed. A quota-constrained stress test ran 25 pairs of disconnected additions with a restarted service for each edit, under both conflict policies: all 92 sites survived, storage stayed within budget, and an unrelated staged chunk was left alone. Data from the published 1.7 ZIPs loaded without a sync rewrite. The 46 Chrome and 115 Firefox files match their ZIP entries byte-for-byte; manifests differ from 1.7 only by version. See [sync behavior and mixed-version limits](storage-recovery-capacity.md#independent-devices-171).
 
-### Current store ZIPs — navigation, import and packaging (30 November 2026)
+### Superseded ZIPs — navigation, import and packaging (30 November 2026; do not submit)
 
 | Package | Bytes | SHA-256 |
 | --- | ---: | --- |
@@ -112,6 +115,27 @@ Two initially identical 42-site profiles made changes before seeing each other's
 Both archives passed integrity and unpacked-file comparison. Validation included 465 unit/contract tests, 52 Chromium/Firefox browser regressions, 95 settings checks, and the same eight two-profile sync cases described above, rerun against these ZIPs. With an artificial 800 ms storage delay in Chrome, the median time from clicking a site just after changing folders to the start of navigation fell from 502.8 ms to 0.3 ms (five runs per build; not page load time).
 
 The PNG stays as an authoring/QA reference, not a second packaged wallpaper. Both decoded assets have identical straight RGBA data; canvas compositing is identical in the Firefox test, while Chromium can round RGB by one level in one translucent edge column (alpha and all opaque pixels match). Release notes for planned features are separate: [roadmap after 1.7.1](roadmap-after-1.7.1.md).
+
+### Current store ZIPs — sync recovery (12 December 2026)
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Chrome 1.7.1 | 622910 | `8673209db044fa02353348eefa0e6a84b482dd60016b0929d4626e535349376a` |
+| Firefox 1.7.1 | 670267 | `f754639c4e1d0301651dea03d48562e4bf9891d9e190ef209faccc81b42b33f0` |
+
+All 47 Chrome and 116 Firefox files matched their unpacked folders byte-for-byte.
+Only `storage-service.mjs` and `sync-records.mjs` changed in the packages since
+the previous candidate. Firefox lint reported no errors, warnings or notices.
+480 unit/contract tests, 52 cross-browser regressions, five native Chrome cases
+and 95 settings checks passed.
+
+The exact ZIPs passed nine scenarios each in Chrome 151 and Firefox 158:
+retry after an interrupted first save, export with a delayed key, a deletion
+followed by another save from the published 1.6 writer, restoring the same ID
+from JSON, importing and renaming within a 417-site collection, plus four
+two-profile cases (add + folder switch and add + add, each in both orders).
+The two-profile checks used native browser storage with local replay, not
+live vendor accounts. See [sync recovery and limits](storage-recovery-capacity.md).
 
 ## What's new — English
 

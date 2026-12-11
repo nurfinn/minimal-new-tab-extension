@@ -6,6 +6,15 @@ export const SYNC_RECORDS = Object.freeze({
   selection: "minimalNewTabSelectedFolderV1"
 });
 
+function validRecord(value, validId, validSite) {
+  if (value === null) return true;
+  if (value?.v !== 1) return false;
+  const size = Object.keys(value).length;
+  if (value.deleted === true) return size === 2;
+  return typeof value.added === "boolean" && validSite(value.site) &&
+    (size === 3 || (size === 4 && validId(value.generationId)));
+}
+
 export function readSiteRecords(stored, validId, validSite) {
   const records = new Map();
   const retiredInline = new Set();
@@ -17,14 +26,16 @@ export function readSiteRecords(stored, validId, validSite) {
     }
     if (!key.startsWith(SYNC_RECORDS.site)) continue;
     const id = key.slice(SYNC_RECORDS.site.length);
-    if (!validId(id) || (value !== null && (value?.v !== 1 ||
-      !(value.deleted === true ? Object.keys(value).length === 2 :
-        typeof value.added === "boolean" && Object.keys(value).length === 3 && validSite(value.site))))) {
+    if (!validId(id) || !validRecord(value, validId, validSite)) {
       return null; // Do not erase or export an unknown/incomplete collection.
     }
     records.set(id, value);
   }
-  for (const id of retiredInline) if (!records.has(id)) records.set(id, { v: 1, deleted: true });
+  for (const id of retiredInline) {
+    // A late original addition cannot undo a confirmed delete. A deliberate
+    // re-import of that ID is a restoration, not another original addition.
+    if (!records.get(id) || records.get(id).added) records.set(id, { v: 1, deleted: true });
+  }
   return records;
 }
 
@@ -37,7 +48,7 @@ export function applyFolderChoice(state, id) {
   return valid ? { ...state, selectedFolderId: id } : state;
 }
 
-export function applySiteRecords(state, sites, records, modern, legacyDeletes, recovered) {
+export function applySiteRecords(state, records, modern, legacyDeletes, recovered) {
   const folderIds = new Set(state.folders.map(f => f.id));
   const materialize = (id, { site }) => ({ id, title: site.title, url: site.url,
     folderId: folderIds.has(site.folderId) ? site.folderId : "root", ...(site.emoji ? { emoji: site.emoji } : {}) });
@@ -46,7 +57,9 @@ export function applySiteRecords(state, sites, records, modern, legacyDeletes, r
   for (const site of state.links) {
     seen.add(site.id);
     const record = records.get(site.id);
-    if (record === null || record?.deleted || (!record && sites[site.id].siteRecord === 1)) continue;
+    // The head and individual keys can arrive in either order. Only explicit
+    // removal evidence may suppress a valid copy in the compatibility mirror.
+    if (record === null || record?.deleted) continue;
     // A legacy edit is visible through the inline copy. A modern snapshot is
     // only a mirror of a managed site: an unrelated writer may have an old copy.
     links.push(record && modern && (record.added || !recovered) ? materialize(site.id, record) : site);
@@ -58,43 +71,60 @@ export function applySiteRecords(state, sites, records, modern, legacyDeletes, r
 const sameSite = (a, b) => a.title === b.title && a.url === b.url &&
   a.folderId === b.folderId && (a.emoji ?? "") === (b.emoji ?? "");
 
-export function planSiteRecords(payload, previous, records, { replace, persisted, legacyDeletes, legacyInline, generationId }) {
-  const writes = {}, retire = [], removedInline = [];
-  for (const [id, record] of records) if (record === null && !Object.hasOwn(payload.sites, id)) retire.push(SYNC_RECORDS.site + id);
+export function planSiteRecords(payload, previous, records, { replace, persisted, legacyDeletes, legacyInline, generationId, stored }) {
+  const writes = {}, retire = {}, removed = new Set();
+  for (const [id, record] of records) {
+    const key = SYNC_RECORDS.site + id;
+    if (Object.hasOwn(payload.sites, id)) continue;
+    // A null received before its batch is the only proof of this deletion.
+    // Persist the ID before clearing the key, even on an unrelated edit.
+    if (record === null) removed.add(id);
+    if (stored[key] === null || (record?.deleted && stored[key]?.added)) retire[key] = stored[key];
+  }
   const before = new Map(previous.links.map(site => [site.id, site]));
   for (const [id, site] of Object.entries(payload.sites)) {
     const prior = before.get(id), record = records.get(id);
     const changed = prior && !sameSite(prior, site);
     const manage = record !== undefined || (!replace && (!prior || (persisted && changed)));
     if (!manage) continue;
-    const born = record?.added ?? (!record?.deleted && !prior);
-    if (!record?.site || changed || (legacyInline && !sameSite(record.site, site) && Object.hasOwn(legacyInline, id))) {
-      writes[SYNC_RECORDS.site + id] = { v: 1, added: born, site: { ...site } };
+    const born = record?.added ?? (record === undefined && !prior);
+    // A replacement can restore an ID hidden by an old writer. In that case
+    // there is no prior visible site to compare, but its old record still wins.
+    const authoritative = replace || (legacyInline && Object.hasOwn(legacyInline, id));
+    if (!record?.site || changed || (authoritative && !sameSite(record.site, site))) {
+      writes[SYNC_RECORDS.site + id] = { v: 1, added: born, site: { ...site }, generationId };
     }
-    // An inherited site remains readable inline if only its core head reached
-    // this replica. For a newly born site, a retired key means removal.
+    // Also identifies which records belong to a staged first publication.
     if (born) site.siteRecord = 1;
   }
   for (const id of new Set([...before.keys(), ...legacyDeletes])) {
     if (Object.hasOwn(payload.sites, id)) continue;
     const record = records.get(id), key = SYNC_RECORDS.site + id;
     if (record?.added) {
-      // All modern mirrors of an independently born site require its live key.
-      // Its removal therefore needs no permanent tombstone, even on a stale head.
+      // Keep an ID-only receipt after the larger live value has been retired.
       writes[key] = null;
-      retire.push(key);
+      retire[key] = null;
+      removed.add(id);
     } else if (record?.site) {
       // A pre-upgrade inline site can still occur in an unmarked stale snapshot.
       writes[key] = { v: 1, deleted: true };
     } else if (persisted && !replace && !record) {
-      removedInline.push(id);
+      removed.add(id);
     }
   }
-  // Old inline IDs need durable deletion markers. Group bulk reductions by
-  // generation, not a shared array: concurrent batches cannot overwrite each
-  // other, and shrinking a large old collection actually frees quota.
-  for (let i = 0; i < removedInline.length; i += 32) {
-    writes[SYNC_RECORDS.removed + generationId + ":" + i] = removedInline.slice(i, i + 32);
+  // Pack small deletions into immutable batches. A concurrent writer can
+  // retire the same old batch: both successors still contain all of its IDs.
+  // Never remove the predecessor until its successor has been read back.
+  if (removed.size) {
+    for (const [key, ids] of Object.entries(stored)) {
+      if (!key.startsWith(SYNC_RECORDS.removed) || ids.length >= 32) continue;
+      for (const id of ids) removed.add(id);
+      retire[key] = ids;
+    }
+  }
+  const ids = [...removed];
+  for (let i = 0; i < ids.length; i += 32) {
+    writes[SYNC_RECORDS.removed + generationId + ":" + i] = ids.slice(i, i + 32);
   }
   return { writes, retire };
 }
