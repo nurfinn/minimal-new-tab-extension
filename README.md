@@ -1,6 +1,6 @@
 # Minimal New Tab by nurfinn
 
-A calm, customizable new tab for Chrome and Firefox. Keep favorite sites in folders, choose emoji icons, swipe between folders, change the background, and move your setup between browsers without an account or backend.
+A simple speed dial for Chrome and Firefox. Group your favorite sites into folders, swipe between them on a trackpad, and use emoji to tell similar links apart. No ads or extra account.
 
 [Visit nurfinn.com](https://nurfinn.com/?utm_source=github&utm_medium=referral)
 
@@ -11,27 +11,28 @@ A calm, customizable new tab for Chrome and Firefox. Keep favorite sites in fold
 | Chrome | 1.7.1 | Shared files in the repository root |
 | Firefox | 1.7.1 | Shared root files plus the isolated `firefox/` overlay |
 
-Chrome and Firefox live in one repository because most product logic is shared. Browser-specific manifests, favicon providers, permissions, UI additions, and release assets remain isolated. Both store archives are produced from explicit allowlists and validated independently before release.
+[Download the 1.7.1 packages](https://github.com/nurfinn/minimal-new-tab-extension/releases/tag/v1.7.1) · [Release notes, checksums and verification](docs/release-1.7.1.md)
 
-Release tags and archives should include the platform:
-
-- `chrome-v1.7.1` → `minimal-new-tab-chrome-v1.7.1.zip`
-- `firefox-v1.7.1` → `minimal-new-tab-firefox-v1.7.1.zip`
+The release includes a separate ZIP for each browser. The Firefox ZIP is for review or temporary loading, not a signed XPI.
 
 ## What's new in 1.7.1
 
-- More reliable site editing when several dialogs or tabs are used in succession.
-- Site and folder drafts stay intact during background saves.
-- JSON export includes the latest saved changes from other tabs and handles larger collections consistently.
-- Safer recovery after interrupted saves and clearer feedback when browser storage is full.
-- Folder selection and keyboard focus stay consistent across open tabs.
+- **Faster navigation.** Switch folders and open a site without waiting for the folder choice to sync.
+- **Safer sync.** Switching folders no longer overwrites a site added elsewhere. If you add a site on each of two devices using the same browser and version 1.7.1, both sites are kept when they sync.
+- **More reliable editing.** Background saves preserve drafts and keyboard focus. You can start editing another site while the previous save finishes.
+- **Clearer backups.** Exports include the latest saved changes from other tabs. Before replacing your collection, compare the current site and folder counts with the backup.
+- **Better recovery.** Retry interrupted first saves, rename sites after a large import, and see when browser storage is full. Deleted sites stay deleted after subsequent saves in 1.6.
+- **Smaller downloads.** The default background is now packaged once, with no loss of image quality.
 
 Both browser editions use version **1.7.1**. Existing sites and settings are preserved, and permissions have not changed.
 
-[Release notes and verification details](docs/release-1.7.1.md).
-Store materials: [English description](docs/store/chrome-description-en.txt),
-[Russian description](docs/store/chrome-description-ru.txt),
-[screenshots and promotional images](design/store/v1.7/README.md).
+| Store materials | English | Русский |
+| --- | --- | --- |
+| Chrome Web Store | [Description](docs/store/chrome-description-en.txt) | [Описание](docs/store/chrome-description-ru.txt) |
+| Firefox Add-ons | [Description](docs/store/firefox-description-en.txt) | [Описание](docs/store/firefox-description-ru.txt) |
+| Release notes | [What's new](docs/store/whats-new-en.txt) | [Что нового](docs/store/whats-new-ru.txt) |
+
+[Screenshots and promotional images](design/store/v1.7/README.md)
 
 ## Highlights
 
@@ -48,13 +49,13 @@ Store materials: [English description](docs/store/chrome-description-en.txt),
 
 ## Site icons
 
-Chrome uses its browser-provided favicon capability with a lightweight hostname fallback.
+Chrome requests site icons from Google's favicon service first, then tries Chrome's built-in icon source.
 
-Firefox includes local icons for popular services, so they work without a network request. Unknown sites keep their letter fallback. Users can optionally enable **Load missing site icons** in Settings; it is off by default, and only the saved hostname is used for the request.
+Firefox uses built-in icons for popular services and a letter for other sites. **Load missing site icons** is optional and off by default.
 
 ## Sync and moving between browsers
 
-Lightweight settings use the browser’s sync storage. Chrome Sync and Firefox Sync are separate systems and do not transfer extension data between browser families. Use Export in one browser and Import in another to move sites, folders, and their order.
+With extension sync enabled, the browser can sync sites, folders and lightweight settings between devices. Chrome Sync and Firefox Sync are separate systems. To move between browsers, export a JSON backup in one and import it in the other. Import replaces the current sites and folders; it does not merge collections.
 
 Versions 1.7 and 1.7.1 export backup format v2, which includes emoji. Versions 1.6 and earlier cannot import v2; update the receiving browser's extension first. Older v1 backups can still be imported.
 

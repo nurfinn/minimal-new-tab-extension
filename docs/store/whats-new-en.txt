@@ -1,0 +1,8 @@
+What’s new in version 1.7.1
+
+• Open a site immediately after switching folders, without waiting for sync.
+• Switching folders no longer overwrites sites added on another device. Add a site on each of two devices running 1.7.1 and both are kept when they sync.
+• Background saves no longer clear your drafts while you edit sites or folders.
+• Exports include the latest changes saved in other tabs. Before importing, you can compare the number of sites and folders in your current collection with the backup.
+• Improved recovery after interrupted saves and fixed an issue with renaming sites in large collections.
+• Reduced the extension size without compromising the quality of the default background.
