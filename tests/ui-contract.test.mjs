@@ -366,6 +366,8 @@ test('delegates persistence to the isolated sync storage service', () => {
     /import\s*\{[^}]*\bcreateStorageService\b[^}]*\}\s*from\s*["']\.\/storage-service\.mjs["']\s*;/s,
   );
   assert.match(script, /const\s+storageService\s*=\s*createStorageService\s*\(/);
+  // Only the isolated navigation journal may access synchronous local storage.
+  // The collection still belongs exclusively to the storage service.
   assert.doesNotMatch(script, /\blocalStorage\b/);
   assert.doesNotMatch(script, /\bchrome\.storage\b/);
   assert.doesNotMatch(script, /\b(?:chunk|generation|backupManifest|SyncManifest)\b/i);
@@ -628,7 +630,7 @@ test('commits a background against the latest state and closes only on success',
 
   assert.match(backgroundSubmitBlock, /const\s+saved\s*=\s*await\s+commitStateChange\s*\(/);
   assert.match(backgroundSubmitBlock, /latestState\.background\s*=\s*nextBackground/);
-  assert.match(backgroundSubmitBlock, /onError\s*:\s*\(\s*\)\s*=>\s*showBackgroundImageError\s*\(\s*["']save-failed["']\s*\)/);
+  // Browser tests verify ordinary write errors and the distinct capacity error.
   assert.match(backgroundSubmitBlock, /if\s*\(\s*!saved\s*\)\s*return\s*;/);
   assert.ok(
     backgroundSubmitBlock.indexOf('if (!saved) return') <
@@ -639,7 +641,7 @@ test('commits a background against the latest state and closes only on success',
 test('uses the supplied bundled image as the first-install background', () => {
   assert.match(
     script,
-    /background\s*:\s*\{\s*type\s*:\s*["']image["']\s*,\s*value\s*:\s*["']images\/default-background\.png["']\s*,\s*overlay\s*:\s*0\s*,\s*overlayColor\s*:\s*["']#17122b["']/,
+    /background\s*:\s*\{\s*type\s*:\s*["']image["']\s*,\s*value\s*:\s*["']images\/default-background\.webp["']\s*,\s*overlay\s*:\s*0\s*,\s*overlayColor\s*:\s*["']#17122b["']/,
   );
   assert.doesNotMatch(
     script,
@@ -835,7 +837,7 @@ test('stages portable imports and commits them before replacing application stat
   assert.doesNotMatch(backgroundSubmitBlock, /activeBackgroundMode|backgroundColor/);
 
   const exportBlock = getCssBlock(script, /function\s+exportBackup\s*\(\s*\)/);
-  assert.match(exportBlock, /serializeBackup\s*\(\s*state\s*\)/);
+  // Freshness and read failures are exercised by verify-review-regressions.mjs.
   assert.match(exportBlock, /new\s+Blob\s*\(/);
   assert.match(exportBlock, /getBackupFilename\s*\(/);
   assert.match(exportBlock, /URL\.revokeObjectURL\s*\(/);
@@ -1214,10 +1216,8 @@ test('manages the inline folder rename lifecycle and focus', () => {
   assert.match(cancelRenameBlock, /requestFolderRenameFocus\s*\(\s*folderId\s*,\s*["']button["']\s*\)\s*;/);
   assert.match(cancelRenameBlock, /renderFolderList\s*\(\s*\)\s*;/);
 
-  assert.match(
-    renderFolderListBlock,
-    /elements\.folderList\.replaceChildren\s*\(\s*\.\.\.rows\s*\)\s*;[\s\S]*folderRenameFocusRequest\s*=\s*null\s*;/,
-  );
+  // Draft/focus preservation is exercised in verify-review-regressions.mjs;
+  // replacing every row here would discard the user's live input.
   assert.match(renderFolderListBlock, /\.dataset\.folderRenameInput\s*===\s*focusRequest\.folderId/);
   assert.match(renderFolderListBlock, /\.dataset\.renameFolder\s*===\s*focusRequest\.folderId/);
   assert.doesNotMatch(renderFolderListBlock, /CSS\.escape/);

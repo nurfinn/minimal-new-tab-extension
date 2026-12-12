@@ -15,20 +15,31 @@ function assertRgbPng(value, width, height) {
   assert.equal(value[25], 2, 'opaque truecolor RGB, not RGBA or indexed color');
 }
 
-test('Chrome store descriptions include the full 1.7 changelog and backup caveats', async () => {
-  for (const locale of ['en', 'ru']) {
-    const copy = await text(`docs/store/chrome-description-${locale}.txt`);
-    assert.match(copy, locale === 'en' ? /What’s new in version 1\.7/ : /Новое в версии 1\.7/);
+for (const browser of ['chrome', 'firefox']) for (const locale of ['en', 'ru']) {
+  test(`${browser}/${locale} listing matches the release, backup limits and icon policy`, async () => {
+    const en = locale === 'en';
+    const manifest = browser === 'chrome' ? 'manifest.json' : 'firefox/manifest.json';
+    const { version } = JSON.parse(await text(manifest));
+    const copy = await text(`docs/store/${browser}-description-${locale}.txt`);
+    const notes = (await text(`docs/store/whats-new-${locale}.txt`)).trim();
+    assert.equal(notes.split('\n')[0], (en ? 'What’s new in version ' : 'Что нового в версии ') + version);
+    assert.ok(copy.trimEnd().endsWith(notes));
     assert.match(copy, /emoji|эмодзи/i);
-    assert.match(copy, locale === 'en' ? /trackpad swipes/ : /свайпами на тачпаде/);
-    assert.match(copy, /1\.6/);
-    assert.match(copy, locale === 'en' ? /not included in JSON backups/ : /не входят в JSON/);
+    assert.match(copy, en ? /swipe.*trackpad/i : /свайп.*тачпаде/i);
+    assert.match(copy, en ? /1\.7 or later/ : /1\.7 или новее/);
+    assert.match(copy, en ? /not included in sync or JSON backups/ : /не входят в JSON/);
+    assert.match(copy, en ? /Chrome and Firefox use separate sync/ : /Chrome и Firefox используют разные системы синхронизации/);
     assert.match(copy, /Storage/);
-    assert.match(copy, /Favicon/);
-    assert.match(copy, locale === 'en' ? /Chrome and Firefox use separate sync/ : /Chrome и Firefox используют разные системы синхронизации/);
+    if (browser === 'chrome') {
+      assert.match(copy, /Favicon/);
+      assert.match(copy, en ? /requests to Google/i : /сервису Google/);
+    } else {
+      assert.match(copy, en ? /off by default/ : /по умолчанию.*встроенные иконки/i);
+      assert.match(copy, en ? /Browsing Activity/ : /Интернет-активность/i);
+    }
     assert.doesNotMatch(copy, /\/Users\/|127\.0\.0\.1|localhost|\.codex/);
-  }
-});
+  });
+}
 
 test('store media contains only the ten opaque 1280×800 screenshots', async () => {
   const directory = 'design/store/v1.7/screenshots/';
@@ -52,8 +63,11 @@ test('approved promotional PNGs preserve their dimensions and final bytes', asyn
 
 test('README links the stored descriptions and media without local absolute paths', async () => {
   const readme = await text('README.md');
-  assert.match(readme, /\(docs\/store\/chrome-description-en\.txt\)/);
-  assert.match(readme, /\(docs\/store\/chrome-description-ru\.txt\)/);
+  for (const locale of ['en', 'ru']) {
+    for (const name of ['chrome-description', 'firefox-description', 'whats-new']) {
+      assert.ok(readme.includes(`(docs/store/${name}-${locale}.txt)`));
+    }
+  }
   assert.match(readme, /\(design\/store\/v1\.7\/README\.md\)/);
   const media = await text('design/store/v1.7/README.md');
   assert.match(media, /440.?280/);

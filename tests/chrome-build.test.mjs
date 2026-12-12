@@ -57,7 +57,7 @@ test('builds a complete root-level Chrome archive from an allowlist', async (t) 
 
   const tempRoot = await mkdtemp(join(tmpdir(), 'minimal-new-tab-chrome-build-'));
   const outputDir = join(tempRoot, 'release');
-  const archivePath = join(tempRoot, 'minimal-new-tab-chrome-v1.7.zip');
+  const archivePath = join(tempRoot, 'minimal-new-tab-chrome-v1.7.1.zip');
   t.after(() => rm(tempRoot, { recursive: true, force: true }));
 
   await mkdir(outputDir, { recursive: true });
@@ -80,6 +80,7 @@ test('builds a complete root-level Chrome archive from an allowlist', async (t) 
     'feature-generation.mjs',
     'feature-state.mjs',
     'folder-gestures.mjs',
+    'folder-selection.mjs',
     'i18n-service.mjs',
     'icons',
     'images',
@@ -91,6 +92,7 @@ test('builds a complete root-level Chrome archive from an allowlist', async (t) 
     'site-icon.mjs',
     'storage-service.mjs',
     'styles.css',
+    'sync-records.mjs',
   ]);
 
   for (const relativePath of [
@@ -110,7 +112,7 @@ test('builds a complete root-level Chrome archive from an allowlist', async (t) 
     'settings-draft.mjs',
     'site-icon.mjs',
     'storage-service.mjs',
-    'images/default-background.png',
+    'images/default-background.webp',
     'icons/icon-16.png',
     'icons/icon-32.png',
     'icons/icon-48.png',

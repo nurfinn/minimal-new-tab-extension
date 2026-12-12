@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { buildChromeRelease } from './build-chrome.mjs';
 import { buildFirefoxRelease } from './build-firefox.mjs';
 import { createStorageService, STORAGE_KEYS } from '../storage-service.mjs';
+import { SYNC_RECORDS } from '../sync-records.mjs';
 
 const require = createRequire(import.meta.url);
 const playwright = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
@@ -45,7 +46,9 @@ function area() {
         .filter(key => Object.hasOwn(this.data, key)).map(key => [key, structuredClone(this.data[key])]));
     },
     async set(values) {
-      if (this.failManifest && Object.hasOwn(values, STORAGE_KEYS.manifest)) throw new Error('QA sync-head rejection');
+      if (this.failManifest && (Object.hasOwn(values, STORAGE_KEYS.manifest) || Object.hasOwn(values, SYNC_RECORDS.selection))) {
+        throw new Error('QA sync rejection');
+      }
       Object.assign(this.data, structuredClone(values));
     },
     async remove(keys) { for (const key of typeof keys === 'string' ? [keys] : keys) delete this.data[key]; },

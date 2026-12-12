@@ -188,7 +188,9 @@ for (const version of [1, 2]) {
     assert.equal(after.links[0].emoji, version === 2 ? "🚀" : undefined);
     assert.equal(after.showAllFolder, false);
     assert.equal(after.shortcutsEnabled, false);
-    assert.deepEqual(local.data, localBefore);
+    // Successful writes can advance local cleanup receipts, never user data.
+    const userLocal = data => Object.fromEntries(Object.entries(data).filter(([key]) => key !== STORAGE_KEYS.publishedSyncChunks));
+    assert.deepEqual(userLocal(local.data), userLocal(localBefore));
     assert.equal(after.background.value, target.background.value);
     assert.equal(JSON.stringify(document).includes("Feature"), false);
     assert.equal(JSON.stringify(document).includes("urlHash"), false);

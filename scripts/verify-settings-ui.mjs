@@ -61,7 +61,7 @@ function area() {
   };
 }
 
-function fixture(image = 'images/default-background.png') {
+function fixture(image = 'images/default-background.webp') {
   return {
     selectedFolderId: 'all', shortcutsEnabled: true,
     folders: [{ id: 'root', name: 'Favorites' }, { id: 'work', name: 'Work' },
@@ -77,6 +77,16 @@ async function check(name, action) {
   catch (error) { report.checks.push({ name, ok: false, error: error.stack }); process.stdout.write(`FAIL ${name}: ${error.message}\n`); }
 }
 
+function assertLocalUserDataUnchanged(before, after) {
+  // A successful sync commit rotates the internal chunk ownership journal.
+  // Nothing else (especially the actual custom wallpaper or its pending file)
+  // may change in local storage as a side effect of toggling folder visibility.
+  const { [STORAGE_KEYS.publishedSyncChunks]: oldJournal, ...oldData } = before;
+  const { [STORAGE_KEYS.publishedSyncChunks]: journal, ...newData } = after;
+  assert.deepEqual(newData, oldData);
+  assert.ok(oldJournal && journal?.version === 1 && Array.isArray(journal.chunkKeys));
+}
+
 async function openSettings(page) {
   if (!(await page.locator('#settingsDialog').isVisible())) await page.locator('#settingsButton').click();
   await page.locator('#settingsDialog[open]').waitFor();
@@ -86,7 +96,7 @@ async function run(platform, build) {
   const root = join(output, platform);
   await build({ sourceRoot, outputDir: root, archivePath: join(output, `minimal-tab-${platform}-ui-test.zip`) });
   const browser = await (platform === 'chrome' ? playwright.chromium : playwright.firefox).launch({ headless: true });
-  const image = await readFile(join(root, 'images/default-background.png'));
+  const image = await readFile(join(sourceRoot, 'images/default-background.png')); // a real custom PNG upload
   const imageData = `data:image/png;base64,${image.toString('base64')}`;
   const sync = area();
   const local = area();
@@ -279,7 +289,7 @@ async function run(platform, build) {
       await page.locator('#folderRow [data-folder]').first().waitFor();
       await openSettings(page);
       assert.match(await page.locator('#backgroundPreviewName').textContent(), /unavailable/);
-      assert.ok((await page.locator('#backgroundPreviewImage').evaluate((el) => el.style.backgroundImage)).includes('default-background.png'));
+      assert.ok((await page.locator('#backgroundPreviewImage').evaluate((el) => el.style.backgroundImage)).includes('default-background.webp'));
       const before = (await service.load(seed)).state.background.customAssetId;
       await page.locator('#backgroundOverlay').press('ArrowRight');
       await page.locator('#saveBackgroundButton').click();
@@ -373,7 +383,7 @@ async function run(platform, build) {
       const payload = { name: 'backup.json', mimeType: 'application/json', buffer: Buffer.from(serializeBackup(imported)) };
       await page.locator('#importBackupInput').setInputFiles(payload);
       await page.locator('#importPreview').waitFor({ state: 'visible' });
-      assert.equal(await page.locator('#importPreviewSites').textContent(), '1');
+      assert.equal(await page.locator('#importPreviewSites').textContent(), 'Now: 25 → after import: 1');
       assert.equal(sync.commits, commits);
       await page.locator('#cancelImportButton').click();
       assert.equal(await page.locator('#importPreview').isVisible(), false);
@@ -721,7 +731,7 @@ async function verifyFolderVisibility(platform, createContext, url, sync, local)
         assert.equal(saved.showAllFolder, false);
         assert.equal(saved.selectedFolderId, 'folder-0');
         for (const key of ['links', 'folders', 'background', 'shortcutsEnabled']) assert.deepEqual(saved[key], before[key]);
-        assert.deepEqual(local.data, beforeLocal);
+        assertLocalUserDataUnchanged(beforeLocal, local.data);
       });
       await check(`${label} survives reload and a second tab and is easy to restore`, async () => {
         await p.reload();
@@ -862,7 +872,7 @@ async function verifyFolderVisibility(platform, createContext, url, sync, local)
 async function runRealChromeSettings() {
   const extension = join(output, 'chrome');
   const profile = join(output, 'settings-real-chrome-profile');
-  const image = await readFile(join(extension, 'images/default-background.png'));
+  const image = await readFile(join(sourceRoot, 'images/default-background.png'));
   let context;
   async function open() {
     context = await playwright.chromium.launchPersistentContext(profile, {
@@ -978,7 +988,7 @@ async function runRealChromeSettings() {
       assert.equal(saved.selectedFolderId, 'work');
       assert.equal(await page.locator('[data-folder="all"]').count(), 0);
       for (const key of ['links', 'folders', 'background', 'shortcutsEnabled']) assert.deepEqual(saved[key], before[key]);
-      assert.deepEqual(await page.evaluate(() => chrome.storage.local.get(null)), beforeLocal);
+      assertLocalUserDataUnchanged(beforeLocal, await page.evaluate(() => chrome.storage.local.get(null)));
       await page.keyboard.press('Escape');
     });
     await check('chrome-extension: full browser close and reopen restores settings and background', async () => {

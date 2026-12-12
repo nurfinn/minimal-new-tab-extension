@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { buildChromeRelease } from './build-chrome.mjs';
 import { buildFirefoxRelease } from './build-firefox.mjs';
 import { createStorageService, STORAGE_KEYS } from '../storage-service.mjs';
+import { SYNC_RECORDS } from '../sync-records.mjs';
 import { recontactTrace } from '../tests/fixtures/trackpad-recontact.mjs';
 import { missedSwipeTraces } from '../tests/fixtures/trackpad-missed-swipes.mjs';
 import { strongSwipeTraces } from '../tests/fixtures/trackpad-strong-swipes.mjs';
@@ -31,7 +32,7 @@ const report = { output, checks: [], limitations: [
   'Firefox is tested over localhost, not as a signed installed add-on. No personal browser or published package is changed.',
 ] };
 const mime = { '.html': 'text/html', '.mjs': 'text/javascript', '.js': 'text/javascript',
-  '.css': 'text/css', '.png': 'image/png', '.svg': 'image/svg+xml', '.json': 'application/json' };
+  '.css': 'text/css', '.png': 'image/png', '.webp': 'image/webp', '.svg': 'image/svg+xml', '.json': 'application/json' };
 const server = createServer(async (request, response) => {
   try {
     const path = resolve(output, `.${decodeURIComponent(new URL(request.url, 'http://localhost').pathname)}`);
@@ -64,15 +65,17 @@ function makeArea() {
       if (this.writeBudget !== null && this.writeAttempts > this.writeBudget) {
         throw new Error('MAX_WRITE_OPERATIONS_PER_MINUTE quota exceeded');
       }
-      if (this.failSet || (this.failManifest && Object.hasOwn(items, STORAGE_KEYS.manifest))) {
+      const publishes = Object.hasOwn(items, STORAGE_KEYS.manifest) || Object.hasOwn(items, SYNC_RECORDS.selection);
+      if (this.failSet || (this.failManifest && publishes)) {
         throw new Error('Test write failure');
       }
       Object.assign(this.data, structuredClone(items));
-      if (Object.hasOwn(items, STORAGE_KEYS.manifest)) {
+      if (publishes) {
         this.commits += 1;
-        const descriptor = items[STORAGE_KEYS.manifest].active;
-        const payload = JSON.parse(descriptor.chunkKeys.map(key => this.data[key]).join(''));
-        this.commitTimeline.push({ commit: this.commits, selectedFolderId: payload.layout.selectedFolderId });
+        const descriptor = items[STORAGE_KEYS.manifest]?.active;
+        const selectedFolderId = items[SYNC_RECORDS.selection] ??
+          JSON.parse(descriptor.chunkKeys.map(key => this.data[key]).join('')).layout.selectedFolderId;
+        this.commitTimeline.push({ commit: this.commits, selectedFolderId });
       }
     },
     async remove(keys) {
@@ -100,32 +103,36 @@ function fixture() {
   };
 }
 
-async function replayRecordedSwipes(page, lastTime = 0, trace = recontactTrace) {
-  return page.evaluate(async ({ trace, lastTime }) => {
+async function replayRecordedSwipes(page, lastTime = 0, trace = recontactTrace, { paced = true } = {}) {
+  return page.evaluate(async ({ trace, lastTime, paced }) => {
     const selection = () => document.querySelector('[data-folder][aria-pressed="true"]')?.dataset.folder;
     let previous = selection();
     const folders = [];
-    const observer = new MutationObserver(() => {
+    const recordSelection = () => {
       const current = selection();
       if (current && current !== previous) { folders.push(current); previous = current; }
-    });
+    };
+    const observer = new MutationObserver(recordSelection);
     observer.observe(document.getElementById('folderRow'), { subtree: true, childList: true, attributes: true });
     const start = performance.now();
     const base = Math.max(start, lastTime) + 500;
     try {
       for (const [time, deltaX, deltaY] of trace) {
         const delay = time - (performance.now() - start);
-        if (delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+        if (paced && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
         const event = new WheelEvent('wheel', { deltaX, deltaY, bubbles: true, cancelable: true });
         Object.defineProperty(event, 'timeStamp', { value: base + time });
         (document.querySelector('.link-card') || document.querySelector('.content')).dispatchEvent(event);
+        // An overdue timer can dispatch several samples in one browser task.
+        // MutationObserver alone sees only the last folder for that whole batch.
+        recordSelection();
       }
       await new Promise((resolve) => setTimeout(resolve, 200));
       return { folders, lastTime: base + trace.at(-1)[0] };
     } finally {
       observer.disconnect();
     }
-  }, { trace, lastTime });
+  }, { trace, lastTime, paced });
 }
 
 async function run(browserName, build) {
@@ -381,6 +388,21 @@ async function run(browserName, build) {
         await settleSelection();
       });
     }
+    await check('a queued wheel burst records every intermediate folder in one task', async () => {
+      // Unpaced synthetic timestamps run ahead of the native wheel clock.
+      // Keep them out of the recognizer used by the following real-wheel test.
+      const queuedPage = await context.newPage();
+      try {
+        await queuedPage.goto(url);
+        await queuedPage.locator('[data-folder="all"][aria-pressed="true"]').waitFor();
+        const burst = [[0, 100, 0], [600, 100, 0], [1200, 100, 0]];
+        const replay = await replayRecordedSwipes(queuedPage, 0, burst, { paced: false });
+        assert.equal(await queuedPage.locator('[aria-pressed="true"][data-folder]').getAttribute('data-folder'), 'empty');
+        assert.deepEqual(replay.folders, ['work', 'personal', 'empty']);
+        await queuedPage.locator('[data-folder="all"]').click();
+        await queuedPage.waitForFunction(async () => (await import('./newtab.js')).updateSafety.getBlockReason() === null);
+      } finally { await queuedPage.close(); }
+    });
     await check('consecutive gestures over cards work without a click or pointer movement', async () => {
       const card = await page.locator('.link-card').first().boundingBox();
       await page.mouse.move(card.x + card.width / 2, card.y + card.height / 2);
@@ -557,8 +579,10 @@ async function run(browserName, build) {
       assert.equal(await selected(), 'work');
       assert.equal(syncArea.commits, before);
     });
-    await check('storage write/read failures keep navigation responsive and preserve saved data', async () => {
+    await check('read/write failures preserve saved data; reload resumes the latest pending swipe', async () => {
       for (const flag of ['failSet', 'failGet']) {
+        const confirmed = (await service.load(seed)).state;
+        assert.equal(confirmed.selectedFolderId, 'work');
         await page.locator('.content').evaluate((el) => { el.scrollTop = 240; });
         const before = structuredClone(syncArea.data);
         syncArea[flag] = true;
@@ -570,7 +594,12 @@ async function run(browserName, build) {
         assert.deepEqual(syncArea.data, before);
         syncArea[flag] = false;
         await page.reload();
+        await expectFolder('empty');
+        await settleSelection();
+        assert.deepEqual((await service.load(seed)).state, { ...confirmed, selectedFolderId: 'empty' });
+        await page.locator('[data-folder="work"]').click();
         await expectFolder('work');
+        await settleSelection();
       }
     });
     await check('a quota failure does not trap navigation and the next gesture can save', async () => {
@@ -606,7 +635,7 @@ async function run(browserName, build) {
       syncArea.readDelay = 0;
       assert.equal(syncArea.commits - before, 1);
     });
-    await check('failed manifest write keeps the prior saved folder without blocking navigation', async () => {
+    await check('a failed selection write keeps confirmed data and retries the pending folder on reload', async () => {
       await settleSelection();
       await page.locator('.content').evaluate((el) => { el.scrollTop = 180; });
       const before = (await service.load(seed)).state;
@@ -618,7 +647,9 @@ async function run(browserName, build) {
       assert.deepEqual((await service.load(seed)).state, before);
       syncArea.failManifest = false;
       await page.reload();
-      await expectFolder('extra-0');
+      await expectFolder('empty');
+      await settleSelection();
+      assert.deepEqual((await service.load(seed)).state, { ...before, selectedFolderId: 'empty' });
     });
     await check('refreshes folder order and keeps sites added by another tab', async () => {
       await page.locator('[data-folder="all"]').click();
@@ -692,14 +723,26 @@ async function run(browserName, build) {
       await expectFolder('personal');
     });
     await page.screenshot({ path: join(output, `${browserName}-folder-swipe.png`) });
-    await check('a newer selection from another tab is not overwritten by a stale swipe', async () => {
-      const changed = await service.update(seed, (latest) => ({ ...latest, selectedFolderId: 'work' }));
-      assert.equal(changed.ok, true);
-      const before = syncArea.commits;
-      await dispatch({ dx: -100 });
-      await expectFolder('work');
-      assert.equal(syncArea.commits, before);
-      assert.equal((await service.load(seed)).state.selectedFolderId, 'work');
+    await check('a newer selection from another tab is not overwritten by an older deferred swipe', async () => {
+      // The preceding case uses real wheel timestamps. Start a fresh recognizer
+      // before returning to the synthetic timestamp sequence.
+      await page.reload();
+      clock = 0;
+      await page.locator('[data-folder="all"]').waitFor();
+      await page.locator('[data-folder="all"]').click();
+      await settleSelection();
+      const second = await context.newPage();
+      try {
+        await second.goto(url);
+        await second.locator('[data-folder="all"][aria-pressed="true"]').waitFor();
+        await dispatch();
+        // The earlier reorder check moved Personal ahead of Work.
+        await expectFolder('personal');
+        await second.locator('[data-folder="work"]').click();
+        await settleSelection();
+        assert.equal((await service.load(seed)).state.selectedFolderId, 'work');
+        await expectFolder('work');
+      } finally { await second.close(); }
     });
     await check('fresh installation with no user folders performs no writes on swipe', async () => {
       syncArea.data = {};

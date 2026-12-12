@@ -265,7 +265,9 @@ test("round-trips hidden All and the unfiled view as a lightweight optional pref
   assert.equal(payload.storageVersion, 1);
   assert.equal(payload.preferences.showAllFolder, false);
   assert.equal(payload.layout.selectedFolderId, "root");
-  assert.deepEqual(localArea.data, {});
+  assert.deepEqual(Object.keys(localArea.data), [STORAGE_KEYS.publishedSyncChunks]);
+  assert.ok(localArea.data[STORAGE_KEYS.publishedSyncChunks].chunkKeys.every(key =>
+    /^(?:minimalNewTabSyncChunk:|minimalNewTabFeatureChunk:)/.test(key) && Object.hasOwn(syncArea.data, key)));
   const reloaded = await createStorageService({ syncArea, localArea, logger: null }).load(makeDefaultState());
   assert.equal(reloaded.state.showAllFolder, false);
   assert.equal(reloaded.state.selectedFolderId, "root");
@@ -308,12 +310,13 @@ test("a failed visibility save retains the last valid snapshot and local backgro
   assert.equal((await service.save(state)).ok, true);
   const before = structuredClone(syncArea.data[STORAGE_KEYS.manifest]);
   syncArea.failSet = () => true;
+  const localBefore = structuredClone(localArea.data);
   assert.equal((await service.save({ ...state, showAllFolder: false })).ok, false);
   assert.deepEqual(syncArea.data[STORAGE_KEYS.manifest], before);
   const loaded = await createStorageService({ syncArea, localArea, logger: null }).load(state);
   assert.equal(loaded.state.showAllFolder, true);
   assert.deepEqual(loaded.state.links, state.links);
-  assert.deepEqual(localArea.data, {});
+  assert.deepEqual(Object.fromEntries(Object.entries(localArea.data).filter(([key]) => key !== STORAGE_KEYS.pendingSyncWrites)), localBefore);
 });
 
 test("prefers the Promise-based Firefox browser storage namespace", async () => {

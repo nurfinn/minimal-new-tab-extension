@@ -1,0 +1,40 @@
+Minimal New Tab turns the new tab page in Firefox into a simple speed dial for your favorite sites. Organize links into folders and swipe between them on your trackpad. No ads, news feeds, or extra widgets.
+
+Keep your sites within reach
+
+• Group shortcuts into folders for work, study, or personal projects.
+• Drag and drop sites and folders to put them in the order you prefer.
+• Hide the All view if you prefer browsing by folder. Sites without a folder stay accessible.
+
+Make it yours
+
+• Tired of identical icons for different documents? Use 📊 for a report and 💡 for your ideas. Search the built-in emoji picker or browse by category, even offline.
+• Choose your own background image and adjust the overlay color and opacity.
+• Press A to add a site, F to manage folders, or S to open settings. You can turn these shortcuts off.
+
+The interface follows your browser language and is available in English and Russian.
+
+Sync and backups
+
+With add-on sync enabled in Firefox Sync, your sites, folders, and some preferences sync across devices signed in to the same Mozilla account.
+
+Chrome and Firefox use separate sync systems. To move between them, export your sites, folders, their order, and chosen emoji to a JSON file, then import it in the other browser.
+
+Importing replaces your current sites and folders but leaves your background unchanged. Custom background images stay on your device and are not included in sync or JSON backups. New backups require version 1.7 or later to import. Older backups are still supported.
+
+Privacy and permissions
+
+No separate account or analytics. Minimal New Tab does not read your browsing history or request access to all websites.
+
+Storage saves your sites, folders, settings, and background. By default, the extension uses built-in icons for popular sites and a letter for other sites. No network request is needed for these icons.
+
+“Load missing site icons” is off by default. If you turn it on in Settings, Firefox asks for permission to share data in the Browsing Activity category. The extension requests missing icons from the site’s hostname and, if needed, from Google’s favicon service. These requests exclude the saved title, URL path, and query parameters. A preview can trigger a request before you save a site. You can turn this option off at any time.
+
+What’s new in version 1.7.1
+
+• Open a site immediately after switching folders, without waiting for sync.
+• Switching folders no longer overwrites sites added on another device. Add a site on each of two devices running 1.7.1 and both are kept when they sync.
+• Background saves no longer clear your drafts while you edit sites or folders.
+• Exports include the latest changes saved in other tabs. Before importing, you can compare the number of sites and folders in your current collection with the backup.
+• Improved recovery after interrupted saves and fixed an issue with renaming sites in large collections.
+• Reduced the extension size without compromising the quality of the default background.
